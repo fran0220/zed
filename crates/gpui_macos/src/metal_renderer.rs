@@ -1163,11 +1163,8 @@ impl MetalRenderer {
         &mut self,
         drawable: &metal::TextureRef,
     ) -> (metal::Texture, metal::Texture) {
-        let (width, height, format) = (
-            drawable.width(),
-            drawable.height(),
-            drawable.pixel_format(),
-        );
+        let (width, height, format) =
+            (drawable.width(), drawable.height(), drawable.pixel_format());
         let stale = self.backdrop_scratch.as_ref().is_none_or(|scratch| {
             scratch.width() != width
                 || scratch.height() != height
@@ -1207,8 +1204,7 @@ impl MetalRenderer {
             }
         }
         let kernel: *mut objc::runtime::Object = unsafe {
-            let alloc: *mut objc::runtime::Object =
-                msg_send![class!(MPSImageGaussianBlur), alloc];
+            let alloc: *mut objc::runtime::Object = msg_send![class!(MPSImageGaussianBlur), alloc];
             let kernel: *mut objc::runtime::Object = msg_send![
                 alloc,
                 initWithDevice: self.device.as_ptr() as *mut objc::runtime::Object
@@ -1263,8 +1259,10 @@ impl MetalRenderer {
             mem::size_of_val(&viewport_size) as u64,
             &viewport_size as *const Size<DevicePixels> as *const _,
         );
-        command_encoder
-            .set_fragment_texture(BackdropBlurInputIndex::SourceTexture as u64, Some(source_texture));
+        command_encoder.set_fragment_texture(
+            BackdropBlurInputIndex::SourceTexture as u64,
+            Some(source_texture),
+        );
 
         let blur_bytes_len = mem::size_of_val(blurs);
         let buffer_contents =
