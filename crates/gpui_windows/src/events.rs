@@ -31,6 +31,35 @@ pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+fn a11y_window_focus_state_for_message(message: u32) -> Option<bool> {
+    match message {
+        WM_SETFOCUS | WM_EXITMENULOOP | WM_EXITSIZEMOVE => Some(true),
+        WM_KILLFOCUS | WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod a11y_focus_tests {
+    use super::a11y_window_focus_state_for_message;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_ACTIVATE, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
+        WM_KILLFOCUS, WM_SETFOCUS,
+    };
+
+    #[test]
+    fn keyboard_focus_and_modal_loop_messages_drive_accesskit_host_focus() {
+        for message in [WM_SETFOCUS, WM_EXITMENULOOP, WM_EXITSIZEMOVE] {
+            assert_eq!(a11y_window_focus_state_for_message(message), Some(true));
+        }
+        for message in [WM_KILLFOCUS, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE] {
+            assert_eq!(a11y_window_focus_state_for_message(message), Some(false));
+        }
+
+        assert_eq!(a11y_window_focus_state_for_message(WM_ACTIVATE), None);
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -78,6 +107,17 @@ impl Drop for DrawWindowGuard<'_> {
 }
 
 impl WindowsWindowInner {
+    fn update_a11y_window_focus_state(&self, is_focused: bool) {
+        let events = {
+            let mut a11y = self.state.a11y.borrow_mut();
+            a11y.as_mut()
+                .and_then(|a11y| a11y.adapter.update_window_focus_state(is_focused))
+        };
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
+
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
         handle: HWND,
@@ -85,6 +125,10 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if let Some(is_focused) = a11y_window_focus_state_for_message(msg) {
+            self.update_a11y_window_focus_state(is_focused);
+        }
+
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -781,16 +825,6 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
-
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
 
         let this = self.clone();
 
