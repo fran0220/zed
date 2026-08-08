@@ -274,6 +274,9 @@ fn node_to_json(
     if node.is_disabled() {
         aria.insert("disabled".into(), json!(true));
     }
+    if node.is_read_only() {
+        aria.insert("read_only".into(), json!(true));
+    }
     if let Some(v) = node.invalid() {
         aria.insert("invalid".into(), json!(format!("{v:?}")));
     }
