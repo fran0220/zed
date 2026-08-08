@@ -261,6 +261,31 @@ fn node_to_json(
     if !lengths.is_empty() {
         aria.insert("character_lengths".into(), json!(lengths));
     }
+    if let Some(direction) = node.text_direction() {
+        aria.insert("text_direction".into(), json!(format!("{direction:?}")));
+    }
+    if let Some(previous) = node.previous_on_line() {
+        aria.insert(
+            "previous_on_line".into(),
+            json!(
+                ephemeral
+                    .get(&previous)
+                    .cloned()
+                    .unwrap_or_else(|| previous.0.to_string())
+            ),
+        );
+    }
+    if let Some(next) = node.next_on_line() {
+        aria.insert(
+            "next_on_line".into(),
+            json!(
+                ephemeral
+                    .get(&next)
+                    .cloned()
+                    .unwrap_or_else(|| next.0.to_string())
+            ),
+        );
+    }
     if let Some(selection) = node.text_selection() {
         let position = |position: accesskit::TextPosition| {
             json!({
