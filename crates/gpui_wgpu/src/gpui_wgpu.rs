@@ -15,8 +15,8 @@ pub use wgpu_renderer::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 mod tests {
     use super::*;
     use gpui::{
-        App, Context, HeadlessAppContext, IntoElement, Render, Window, div, prelude::*, px, rgb,
-        size,
+        App, Bounds, Context, Corners, EdgeFade, HeadlessAppContext, IntoElement, Render, Window,
+        canvas, div, fill, prelude::*, px, rgb, size,
     };
     use std::{path::PathBuf, sync::Arc};
 
@@ -63,6 +63,33 @@ mod tests {
                                 ),
                         ),
                 )
+        }
+    }
+
+    struct RuntimePrimitiveTestView;
+
+    impl Render for RuntimePrimitiveTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(0x172033)).child(
+                canvas(
+                    |_, _, _| (),
+                    |bounds, (), window, _| {
+                        window.paint_backdrop_blur(bounds, Corners::all(px(12.0)), px(16.0));
+                        window.with_edge_fade(
+                            Some(EdgeFade {
+                                bounds: Bounds::new(bounds.origin, bounds.size),
+                                band: px(32.0),
+                                top: true,
+                                bottom: false,
+                                left: false,
+                                right: false,
+                            }),
+                            |window| window.paint_quad(fill(bounds, rgb(0xef4444))),
+                        );
+                    },
+                )
+                .size_full(),
+            )
         }
     }
 
@@ -127,6 +154,39 @@ mod tests {
             }
             first.save(path)?;
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_runtime_primitives_render_headlessly() -> anyhow::Result<()> {
+        let text_system = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
+            Some(Box::new(
+                WgpuHeadlessRenderer::new().expect("failed to create wgpu headless renderer"),
+            ))
+        });
+        let window = cx.open_window(size(px(160.0), px(96.0)), |_, cx: &mut App| {
+            cx.new(|_| RuntimePrimitiveTestView)
+        })?;
+        let window = window.into();
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })?;
+
+        let image = cx.capture_screenshot(window)?;
+        let faded_edge = image.get_pixel(160, 4).0;
+        let solid_center = image.get_pixel(160, 100).0;
+
+        assert_eq!(image.dimensions(), (320, 192));
+        assert!(
+            solid_center[0] > 200 && solid_center[1] < 100 && solid_center[2] < 100,
+            "edge-faded quad did not reach its solid color: {solid_center:?}"
+        );
+        assert!(
+            faded_edge[0] + 100 < solid_center[0],
+            "edge-faded quad did not fade at the top edge: edge={faded_edge:?}, center={solid_center:?}"
+        );
 
         Ok(())
     }

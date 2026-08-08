@@ -1,0 +1,36 @@
+name: gpui-kit consumer
+
+on:
+  workflow_dispatch:
+    inputs:
+      gpui_kit_ref:
+        description: gpui-kit branch, tag, or commit that pins this Zed revision
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate gpui-kit against this fork revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out gpui-kit
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.0
+        with:
+          repository: fran0220/gpui-kit
+          ref: ${{ inputs.gpui_kit_ref }}
+
+      - name: Install gpui-kit dependencies
+        run: .agents/setup
+
+      - name: Verify the consumer pins this exact fork revision
+        run: cargo run -p xtask -- dependencies check --expected-zed-revision "$GITHUB_SHA"
+
+      - name: Run the deterministic non-visual gate
+        run: cargo run -p xtask -- gate
+
+      - name: Run the software-rendered visual gate
+        run: cargo run -p xtask -- headless check
