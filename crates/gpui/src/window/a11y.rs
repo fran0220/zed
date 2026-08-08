@@ -241,7 +241,21 @@ impl A11y {
             // The focused element is properly exposed; reset the dedup so a
             // later focus on a node-less element logs again.
             self.last_focus_without_node = None;
-            self.nodes.set_focus(node_id);
+            let focus_id = self.focus_ids.get(&node_id).copied();
+            let existing_focus_id = self
+                .nodes
+                .focus
+                .and_then(|existing| self.focus_ids.get(&existing).copied());
+            if focus_id.is_some() && focus_id == existing_focus_id {
+                // Composite controls can expose nested role-bearing nodes for
+                // one logical GPUI focus handle (for example a spinbutton
+                // around its editable text node). Prefer the deepest node
+                // visited during prepaint, while retaining the assertion for
+                // genuinely competing focus handles.
+                self.nodes.focus = Some(node_id);
+            } else {
+                self.nodes.set_focus(node_id);
+            }
         } else {
             // The element registered a focus handle and an id, but never got a
             // node because it has no role.

@@ -4812,6 +4812,12 @@ mod tests {
                         .h(px(50.))
                         .track_focus(&self.focus_a)
                         .role(crate::Role::Button)
+                        .child(
+                            div()
+                                .id("a-child")
+                                .track_focus(&self.focus_a)
+                                .role(crate::Role::Label),
+                        )
                         .on_click(move |_, _, _| clicks_a.borrow_mut().push("a")),
                 )
                 .child(
@@ -4912,6 +4918,19 @@ mod tests {
 
         cx.update_window(window, |_, window, _| {
             assert!(focus_a.is_focused(window));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.update_window(window, |_, window, _| {
+            let tree: serde_json::Value = serde_json::from_str(
+                &window
+                    .debug_a11y_tree_json()
+                    .expect("accessibility adapter is active"),
+            )
+            .expect("valid accessibility debug tree");
+            let focused = tree["gpui_focus"].as_str().expect("focused debug id");
+            assert_eq!(tree["nodes"][focused]["element_id"], "Name(\"a-child\")");
         })
         .unwrap();
     }
