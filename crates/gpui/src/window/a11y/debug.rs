@@ -283,6 +283,12 @@ fn node_to_json(
     if node.is_busy() {
         aria.insert("busy".into(), json!(true));
     }
+    if let Some(v) = node.live() {
+        aria.insert("live".into(), json!(format!("{v:?}")));
+    }
+    if node.is_live_atomic() {
+        aria.insert("live_atomic".into(), json!(true));
+    }
 
     // Numeric properties.
     if let Some(v) = node.numeric_value() {

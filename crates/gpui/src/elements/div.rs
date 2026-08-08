@@ -1353,6 +1353,18 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set how updates to this element should be announced.
+    fn aria_live(mut self, politeness: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(politeness);
+        self
+    }
+
+    /// Set whether a live-region update should announce the whole region.
+    fn aria_live_atomic(mut self, atomic: bool) -> Self {
+        self.interactivity().aria.live_atomic = atomic;
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2007,6 +2019,8 @@ pub(crate) struct AriaProperties {
     pub(crate) invalid: bool,
     pub(crate) required: bool,
     pub(crate) busy: bool,
+    pub(crate) live: Option<accesskit::Live>,
+    pub(crate) live_atomic: bool,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
@@ -3390,6 +3404,12 @@ impl Interactivity {
         if self.aria.busy {
             node.set_busy();
         }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
+        if self.aria.live_atomic {
+            node.set_live_atomic();
+        }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
         }
@@ -4726,6 +4746,8 @@ mod tests {
         interactivity.aria.invalid = true;
         interactivity.aria.required = true;
         interactivity.aria.busy = true;
+        interactivity.aria.live = Some(accesskit::Live::Polite);
+        interactivity.aria.live_atomic = true;
 
         let mut node = accesskit::Node::new(accesskit::Role::SpinButton);
         interactivity.write_a11y_info(&mut node);
@@ -4741,6 +4763,8 @@ mod tests {
         assert_eq!(node.invalid(), Some(accesskit::Invalid::True));
         assert!(node.is_required());
         assert!(node.is_busy());
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+        assert!(node.is_live_atomic());
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
