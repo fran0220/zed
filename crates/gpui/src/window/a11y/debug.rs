@@ -257,6 +257,28 @@ fn node_to_json(
     if let Some(v) = node.role_description() {
         aria.insert("role_description".into(), json!(v));
     }
+    let lengths = node.character_lengths();
+    if !lengths.is_empty() {
+        aria.insert("character_lengths".into(), json!(lengths));
+    }
+    if let Some(selection) = node.text_selection() {
+        let position = |position: accesskit::TextPosition| {
+            json!({
+                "node": ephemeral
+                    .get(&position.node)
+                    .cloned()
+                    .unwrap_or_else(|| position.node.0.to_string()),
+                "character_index": position.character_index,
+            })
+        };
+        aria.insert(
+            "text_selection".into(),
+            json!({
+                "anchor": position(selection.anchor),
+                "focus": position(selection.focus),
+            }),
+        );
+    }
 
     // Boolean / enum states.
     if let Some(v) = node.is_selected() {
