@@ -4811,6 +4811,7 @@ mod tests {
                         .w(px(50.))
                         .h(px(50.))
                         .track_focus(&self.focus_a)
+                        .role(crate::Role::Button)
                         .on_click(move |_, _, _| clicks_a.borrow_mut().push("a")),
                 )
                 .child(
@@ -4819,6 +4820,7 @@ mod tests {
                         .w(px(50.))
                         .h(px(50.))
                         .track_focus(&self.focus_b)
+                        .role(crate::Role::Button)
                         .on_click(move |_, _, _| clicks_b.borrow_mut().push("b")),
                 )
         }
@@ -4855,6 +4857,53 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn accessibility_focus_action_focuses_owning_handle() {
+        let (mut cx, window, _clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+        cx.activate_accessibility(window);
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let target = cx
+            .update_window(window, |_, window, _| {
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("accessibility adapter is active"),
+                )
+                .expect("valid accessibility debug tree");
+                let node = tree["nodes"]
+                    .as_object()
+                    .and_then(|nodes| {
+                        nodes
+                            .values()
+                            .find(|node| node["element_id"] == "Name(\"a\")")
+                    })
+                    .expect("focusable role-bearing node");
+                accesskit::NodeId(
+                    node["accesskit_id"]
+                        .as_str()
+                        .expect("node id")
+                        .parse()
+                        .expect("numeric node id"),
+                )
+            })
+            .unwrap();
+        cx.dispatch_accessibility_action(
+            window,
+            accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        );
+
+        cx.update_window(window, |_, window, _| {
+            assert!(focus_a.is_focused(window));
         })
         .unwrap();
     }

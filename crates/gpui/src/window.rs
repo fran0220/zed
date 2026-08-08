@@ -6267,6 +6267,11 @@ impl Window {
                 if let Some(focus_id) = self.a11y.focus_ids.get(&request.target_node).copied()
                     && let Some(handle) = FocusHandle::for_id(focus_id, &cx.focus_handles)
                 {
+                    // A platform accessibility client expects SetFocus to move
+                    // system keyboard focus, not only GPUI's internal dispatch
+                    // focus. Activate the owning window before selecting its
+                    // role-bearing element.
+                    self.activate_window();
                     self.focus(&handle, cx);
                 }
             }
