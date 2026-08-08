@@ -271,6 +271,18 @@ fn node_to_json(
     if let Some(v) = node.orientation() {
         aria.insert("orientation".into(), json!(format!("{v:?}")));
     }
+    if node.is_disabled() {
+        aria.insert("disabled".into(), json!(true));
+    }
+    if let Some(v) = node.invalid() {
+        aria.insert("invalid".into(), json!(format!("{v:?}")));
+    }
+    if node.is_required() {
+        aria.insert("required".into(), json!(true));
+    }
+    if node.is_busy() {
+        aria.insert("busy".into(), json!(true));
+    }
 
     // Numeric properties.
     if let Some(v) = node.numeric_value() {

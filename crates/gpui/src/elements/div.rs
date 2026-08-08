@@ -1329,6 +1329,30 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set whether this element is unavailable for interaction.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
+    /// Set whether this element's value is invalid.
+    fn aria_invalid(mut self, invalid: bool) -> Self {
+        self.interactivity().aria.invalid = invalid;
+        self
+    }
+
+    /// Set whether this element requires a value.
+    fn aria_required(mut self, required: bool) -> Self {
+        self.interactivity().aria.required = required;
+        self
+    }
+
+    /// Set whether this element is currently being updated.
+    fn aria_busy(mut self, busy: bool) -> Self {
+        self.interactivity().aria.busy = busy;
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -1979,6 +2003,10 @@ pub(crate) struct AriaProperties {
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
+    pub(crate) disabled: bool,
+    pub(crate) invalid: bool,
+    pub(crate) required: bool,
+    pub(crate) busy: bool,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
@@ -3350,6 +3378,18 @@ impl Interactivity {
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
         }
+        if self.aria.disabled {
+            node.set_disabled();
+        }
+        if self.aria.invalid {
+            node.set_invalid(accesskit::Invalid::True);
+        }
+        if self.aria.required {
+            node.set_required();
+        }
+        if self.aria.busy {
+            node.set_busy();
+        }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
         }
@@ -4682,6 +4722,10 @@ mod tests {
         interactivity.aria.min_numeric_value = Some(6.0);
         interactivity.aria.max_numeric_value = Some(72.0);
         interactivity.aria.numeric_value_step = Some(1.0);
+        interactivity.aria.disabled = true;
+        interactivity.aria.invalid = true;
+        interactivity.aria.required = true;
+        interactivity.aria.busy = true;
 
         let mut node = accesskit::Node::new(accesskit::Role::SpinButton);
         interactivity.write_a11y_info(&mut node);
@@ -4693,6 +4737,10 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+        assert!(node.is_disabled());
+        assert_eq!(node.invalid(), Some(accesskit::Invalid::True));
+        assert!(node.is_required());
+        assert!(node.is_busy());
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
