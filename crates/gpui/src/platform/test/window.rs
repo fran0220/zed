@@ -1,5 +1,5 @@
 use crate::{
-    AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, DevicePixels,
+    A11yCallbacks, AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, DevicePixels,
     DispatchEventResult, GpuSpecs, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PromptButton, RequestFrameOptions, Scene, Size, TestPlatform, TileId, WindowAppearance,
@@ -35,6 +35,7 @@ pub(crate) struct TestWindowState {
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     appearance_change_callback: Option<Box<dyn FnMut()>>,
+    a11y_callbacks: Option<A11yCallbacks>,
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
     appearance: WindowAppearance,
@@ -91,6 +92,7 @@ impl TestWindow {
             resize_callback: None,
             moved_callback: None,
             appearance_change_callback: None,
+            a11y_callbacks: None,
             input_handler: None,
             is_fullscreen: false,
             appearance: WindowAppearance::Light,
@@ -131,6 +133,16 @@ impl TestWindow {
         drop(lock);
         callback();
         self.0.lock().appearance_change_callback = Some(callback);
+    }
+
+    pub fn simulate_a11y_activation(&self) {
+        let mut lock = self.0.lock();
+        let Some(callbacks) = lock.a11y_callbacks.take() else {
+            return;
+        };
+        drop(lock);
+        drop((callbacks.activation)());
+        self.0.lock().a11y_callbacks = Some(callbacks);
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
@@ -320,6 +332,10 @@ impl PlatformWindow for TestWindow {
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().appearance_change_callback = Some(callback);
+    }
+
+    fn a11y_init(&self, callbacks: A11yCallbacks) {
+        self.0.lock().a11y_callbacks = Some(callbacks);
     }
 
     fn draw(&self, scene: &Scene) {

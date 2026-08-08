@@ -527,6 +527,12 @@ impl TestAppContext {
         .unwrap();
     }
 
+    /// Activates the test window's platform accessibility adapter.
+    pub fn activate_accessibility(&mut self, window: AnyWindowHandle) {
+        self.test_window(window).simulate_a11y_activation();
+        self.run_until_parked();
+    }
+
     /// Returns the `TestWindow` backing the given handle.
     pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
         self.app
