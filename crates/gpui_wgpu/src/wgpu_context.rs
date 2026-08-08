@@ -94,35 +94,16 @@ impl WgpuContext {
 
         let (adapter, device, queue, dual_source_blending, color_texture_format) =
             gpui::block_on(async {
-                let adapter = match instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::HighPerformance,
-                        compatible_surface: None,
-                        force_fallback_adapter: false,
-                    })
+                let adapter = instance
+                    .request_adapter(&headless_adapter_options())
                     .await
-                {
-                    Ok(adapter) => adapter,
-                    Err(primary_error) => {
-                        log::warn!(
-                            "Failed to request a headless GPU adapter: {primary_error}. \
-                             Retrying with a fallback adapter."
-                        );
-                        instance
-                            .request_adapter(&wgpu::RequestAdapterOptions {
-                                power_preference: wgpu::PowerPreference::HighPerformance,
-                                compatible_surface: None,
-                                force_fallback_adapter: true,
-                            })
-                            .await
-                            .map_err(|fallback_error| {
-                                anyhow::anyhow!(
-                                    "Failed to request a headless GPU adapter: {primary_error}; \
-                                     fallback adapter request also failed: {fallback_error}"
-                                )
-                            })?
-                    }
-                };
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "Failed to request the software adapter required for deterministic \
+                             headless rendering: {error}. Ensure a wgpu fallback adapter is \
+                             installed (WARP on Windows or a software Vulkan adapter on Linux)."
+                        )
+                    })?;
                 let (device, queue, dual_source_blending, color_texture_format) =
                     Self::create_device(&adapter).await?;
                 anyhow::Ok((
@@ -163,10 +144,15 @@ impl WgpuContext {
             }
         });
 
+        let adapter_info = adapter.get_info();
         log::info!(
-            "Selected GPU adapter: {:?} ({:?})",
-            adapter.get_info().name,
-            adapter.get_info().backend
+            "Selected GPU adapter: name={:?}, backend={:?}, device_type={:?}, vendor={:#06x}, \
+             device={:#06x}",
+            adapter_info.name,
+            adapter_info.backend,
+            adapter_info.device_type,
+            adapter_info.vendor,
+            adapter_info.device,
         );
 
         Self {
@@ -527,6 +513,15 @@ impl WgpuContext {
     }
 }
 
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+fn headless_adapter_options() -> wgpu::RequestAdapterOptions<'static, 'static> {
+    wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: true,
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     let mut id = id.trim();
@@ -546,7 +541,15 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pci_id;
+    use super::{headless_adapter_options, parse_pci_id};
+
+    #[test]
+    fn test_headless_adapter_options_require_fallback_adapter() {
+        let options = headless_adapter_options();
+
+        assert!(options.force_fallback_adapter);
+        assert!(options.compatible_surface.is_none());
+    }
 
     #[test]
     fn test_parse_device_id() {
