@@ -1341,6 +1341,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Set whether this element is a modal surface.
+    fn aria_modal(mut self, modal: bool) -> Self {
+        self.interactivity().aria.modal = modal;
+        self
+    }
+
     /// Set whether this element's value is invalid.
     fn aria_invalid(mut self, invalid: bool) -> Self {
         self.interactivity().aria.invalid = invalid;
@@ -2023,6 +2029,7 @@ pub(crate) struct AriaProperties {
     pub(crate) expanded: Option<bool>,
     pub(crate) disabled: bool,
     pub(crate) read_only: bool,
+    pub(crate) modal: bool,
     pub(crate) invalid: bool,
     pub(crate) required: bool,
     pub(crate) busy: bool,
@@ -3405,6 +3412,9 @@ impl Interactivity {
         if self.aria.read_only {
             node.set_read_only();
         }
+        if self.aria.modal {
+            node.set_modal();
+        }
         if self.aria.invalid {
             node.set_invalid(accesskit::Invalid::True);
         }
@@ -4754,6 +4764,7 @@ mod tests {
         interactivity.aria.numeric_value_step = Some(1.0);
         interactivity.aria.disabled = true;
         interactivity.aria.read_only = true;
+        interactivity.aria.modal = true;
         interactivity.aria.invalid = true;
         interactivity.aria.required = true;
         interactivity.aria.busy = true;
@@ -4772,6 +4783,7 @@ mod tests {
         assert_eq!(node.numeric_value_step(), Some(1.0));
         assert!(node.is_disabled());
         assert!(node.is_read_only());
+        assert!(node.is_modal());
         assert_eq!(node.invalid(), Some(accesskit::Invalid::True));
         assert!(node.is_required());
         assert!(node.is_busy());
