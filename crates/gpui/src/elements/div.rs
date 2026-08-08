@@ -4823,6 +4823,14 @@ mod tests {
                         .role(crate::Role::Button)
                         .on_click(move |_, _, _| clicks_b.borrow_mut().push("b")),
                 )
+                .child(
+                    div()
+                        .id("generated")
+                        .w(px(50.))
+                        .h(px(50.))
+                        .tab_index(0)
+                        .role(crate::Role::Button),
+                )
         }
     }
 
@@ -4904,6 +4912,64 @@ mod tests {
 
         cx.update_window(window, |_, window, _| {
             assert!(focus_a.is_focused(window));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn accessibility_focus_action_focuses_generated_tab_handle() {
+        let (mut cx, window, _clicks, _focus_a, _focus_b) = setup_keyboard_activation_test();
+        cx.activate_accessibility(window);
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let (target, expected_debug_focus) = cx
+            .update_window(window, |_, window, _| {
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("accessibility adapter is active"),
+                )
+                .expect("valid accessibility debug tree");
+                let (debug_id, node) = tree["nodes"]
+                    .as_object()
+                    .and_then(|nodes| {
+                        nodes
+                            .iter()
+                            .find(|(_, node)| node["element_id"] == "Name(\"generated\")")
+                    })
+                    .expect("generated focusable role-bearing node");
+                (
+                    accesskit::NodeId(
+                        node["accesskit_id"]
+                            .as_str()
+                            .expect("node id")
+                            .parse()
+                            .expect("numeric node id"),
+                    ),
+                    debug_id.clone(),
+                )
+            })
+            .unwrap();
+        cx.dispatch_accessibility_action(
+            window,
+            accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        );
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        cx.update_window(window, |_, window, _| {
+            let tree: serde_json::Value = serde_json::from_str(
+                &window
+                    .debug_a11y_tree_json()
+                    .expect("accessibility adapter is active"),
+            )
+            .expect("valid accessibility debug tree");
+            assert_eq!(tree["gpui_focus"], expected_debug_focus);
         })
         .unwrap();
     }
