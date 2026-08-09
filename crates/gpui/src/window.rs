@@ -937,6 +937,9 @@ pub(crate) struct Frame {
     /// First paint operation that belongs on the GPUI overlay surface.
     pub(crate) overlay_scene_start: usize,
     pub(crate) hitboxes: Vec<Hitbox>,
+    /// Interactive hitboxes keyed by stable element identity, used to carry
+    /// pointer capture across frames that redraw during a gesture.
+    pointer_capture_hitboxes: FxHashMap<GlobalElementId, HitboxId>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -984,6 +987,7 @@ impl Frame {
             scene: Scene::default(),
             overlay_scene_start: 0,
             hitboxes: Vec::new(),
+            pointer_capture_hitboxes: FxHashMap::default(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
@@ -1013,6 +1017,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.hitboxes.clear();
+        self.pointer_capture_hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
@@ -1166,6 +1171,10 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// The stable identity behind `captured_hitbox`, when the capturing
+    /// element has an id. This remaps capture to its replacement hitbox after
+    /// a redraw.
+    captured_pointer_element: Option<GlobalElementId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     pub(crate) a11y: A11y,
@@ -1913,6 +1922,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            captured_pointer_element: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             a11y: A11y::new(
@@ -2816,16 +2826,37 @@ impl Window {
     /// The capture is automatically released on mouse up.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
         self.captured_hitbox = Some(hitbox_id);
+        self.captured_pointer_element = self
+            .rendered_frame
+            .pointer_capture_hitboxes
+            .iter()
+            .find_map(|(element_id, id)| (*id == hitbox_id).then(|| element_id.clone()));
     }
 
     /// Releases any active pointer capture.
     pub fn release_pointer(&mut self) {
         self.captured_hitbox = None;
+        self.captured_pointer_element = None;
     }
 
     /// Returns the hitbox that has captured the pointer, if any.
     pub fn captured_hitbox(&self) -> Option<HitboxId> {
         self.captured_hitbox
+    }
+
+    /// Associates a frame-local hitbox with a stable element id and remaps an
+    /// active pointer capture when this is the next frame of that element.
+    pub(crate) fn register_pointer_capture_hitbox(
+        &mut self,
+        element_id: &GlobalElementId,
+        hitbox_id: HitboxId,
+    ) {
+        self.next_frame
+            .pointer_capture_hitboxes
+            .insert(element_id.clone(), hitbox_id);
+        if self.captured_pointer_element.as_ref() == Some(element_id) {
+            self.captured_hitbox = Some(hitbox_id);
+        }
     }
 
     /// The current state of the keyboard's modifiers
@@ -5368,6 +5399,7 @@ impl Window {
         // Auto-release pointer capture on mouse up
         if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
             self.captured_hitbox = None;
+            self.captured_pointer_element = None;
         }
     }
 

@@ -141,6 +141,7 @@ impl Interactivity {
     /// While captured, mouse move and mouse up listeners on this element continue to receive
     /// events when the pointer is outside its bounds. The pointer is captured before `listener`
     /// runs and [`Window`] releases it automatically after dispatching the mouse up event.
+    /// Give the element an id to preserve capture when the gesture redraws the window.
     ///
     /// The imperative API equivalent of
     /// [`InteractiveElement::on_mouse_down_with_pointer_capture`].
@@ -869,6 +870,7 @@ pub trait InteractiveElement: Sized {
     /// While captured, mouse move and mouse up listeners on this element continue to receive
     /// events when the pointer is outside its bounds. The pointer is captured before `listener`
     /// runs and [`Window`] releases it automatically after dispatching the mouse up event.
+    /// Give the element an id to preserve capture when the gesture redraws the window.
     ///
     /// The fluent API equivalent of [`Interactivity::on_mouse_down_with_pointer_capture`].
     fn on_mouse_down_with_pointer_capture(
@@ -2345,6 +2347,9 @@ impl Interactivity {
                             } else {
                                 None
                             };
+                            if let (Some(global_id), Some(hitbox)) = (global_id, hitbox.as_ref()) {
+                                window.register_pointer_capture_hitbox(global_id, hitbox.id);
+                            }
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
@@ -4331,6 +4336,7 @@ mod tests {
             let ups = self.ups.clone();
             div().size_full().child(
                 div()
+                    .id("pointer-capture-target")
                     .size(px(50.))
                     .on_mouse_down_with_pointer_capture(MouseButton::Left, |_, _, _| {})
                     .on_mouse_move(move |_, _, _| moves.set(moves.get() + 1))
@@ -4340,7 +4346,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_capture_delivers_move_and_up_outside_the_element() {
+    fn pointer_capture_survives_a_redraw_and_delivers_events_outside_the_element() {
         let mut cx = TestAppContext::single();
         let moves = Rc::new(Cell::new(0));
         let ups = Rc::new(Cell::new(0));
@@ -4366,7 +4372,13 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            assert!(window.captured_hitbox().is_some());
+            let before_redraw = window.captured_hitbox().expect("captured");
+            window.draw(cx).clear(cx);
+            let after_redraw = window.captured_hitbox().expect("still captured");
+            assert_ne!(
+                before_redraw, after_redraw,
+                "the next frame has a new hitbox"
+            );
             window.dispatch_event(
                 MouseMoveEvent {
                     position: point(px(75.), px(75.)),
