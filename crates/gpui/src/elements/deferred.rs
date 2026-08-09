@@ -97,9 +97,14 @@ impl Deferred {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
     use crate::{
-        Context, Entity, StyleRefinement, TestAppContext, Window, anchored, deferred, div, point,
-        prelude::*, px, size,
+        Context, Entity, StyleRefinement, TestAppContext, Window, anchored, canvas, deferred, div,
+        point, prelude::*, px, size,
     };
 
     /// A stand-in for a dock panel hosting a popover (deferred draw) whose
@@ -202,5 +207,193 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    struct ObservedPanel {
+        name: &'static str,
+        render_count: Rc<Cell<usize>>,
+        observations: Rc<RefCell<Vec<(&'static str, &'static str)>>>,
+    }
+
+    impl Render for ObservedPanel {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.render_count.set(self.render_count.get() + 1);
+
+            let observation = |stage, observations: Rc<RefCell<Vec<_>>>| {
+                let name = self.name;
+                canvas(
+                    move |_, window, _| {
+                        window.observe_prepaint(move |_, _| {
+                            observations.borrow_mut().push((name, stage));
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+            };
+
+            div()
+                .child(observation("normal", self.observations.clone()))
+                .child(
+                    deferred(
+                        div()
+                            .child(observation("deferred", self.observations.clone()))
+                            .child(
+                                deferred(observation("nested", self.observations.clone()))
+                                    .with_priority(2),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+        }
+    }
+
+    struct ObservedRoot {
+        mounted: bool,
+        panel: Entity<ObservedPanel>,
+        unrelated: Entity<ObservedPanel>,
+    }
+
+    impl Render for ObservedRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .when(self.mounted, |element| {
+                    element.child(
+                        self.panel
+                            .clone()
+                            .cached(StyleRefinement::default().absolute().size_full()),
+                    )
+                })
+                .child(
+                    self.unrelated
+                        .clone()
+                        .cached(StyleRefinement::default().absolute().size_full()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn cached_prepaint_observations_follow_reuse_and_mount_lifecycle(cx: &mut TestAppContext) {
+        let observations = Rc::new(RefCell::new(Vec::new()));
+        let panel_render_count = Rc::new(Cell::new(0));
+        let unrelated_render_count = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(800.), px(600.)), |_, cx| {
+            let panel = cx.new({
+                let observations = observations.clone();
+                let render_count = panel_render_count.clone();
+                move |_| ObservedPanel {
+                    name: "normal",
+                    render_count,
+                    observations,
+                }
+            });
+            let unrelated = cx.new({
+                let observations = observations.clone();
+                let render_count = unrelated_render_count.clone();
+                move |_| ObservedPanel {
+                    name: "unrelated",
+                    render_count,
+                    observations,
+                }
+            });
+            ObservedRoot {
+                mounted: true,
+                panel,
+                unrelated,
+            }
+        });
+        cx.run_until_parked();
+
+        assert_eq!(panel_render_count.get(), 1);
+        assert_eq!(unrelated_render_count.get(), 1);
+        assert_eq!(
+            observations.borrow().as_slice(),
+            [
+                ("normal", "normal"),
+                ("unrelated", "normal"),
+                ("normal", "deferred"),
+                ("unrelated", "deferred"),
+                ("normal", "nested"),
+                ("unrelated", "nested"),
+            ]
+        );
+        observations.borrow_mut().clear();
+
+        for _ in 0..2 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.run_until_parked();
+            assert_eq!(
+                observations.borrow().as_slice(),
+                [
+                    ("normal", "normal"),
+                    ("unrelated", "normal"),
+                    ("normal", "deferred"),
+                    ("unrelated", "deferred"),
+                    ("normal", "nested"),
+                    ("unrelated", "nested"),
+                ]
+            );
+            observations.borrow_mut().clear();
+        }
+        assert_eq!(panel_render_count.get(), 1);
+        assert_eq!(unrelated_render_count.get(), 1);
+
+        window
+            .update(cx, |root, _, cx| {
+                root.panel.update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(panel_render_count.get(), 2);
+        assert_eq!(unrelated_render_count.get(), 1);
+        assert_eq!(
+            observations.borrow().as_slice(),
+            [
+                ("normal", "normal"),
+                ("unrelated", "normal"),
+                ("normal", "deferred"),
+                ("unrelated", "deferred"),
+                ("normal", "nested"),
+                ("unrelated", "nested"),
+            ]
+        );
+        observations.borrow_mut().clear();
+
+        window
+            .update(cx, |root, _, cx| {
+                root.mounted = false;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            observations.borrow().as_slice(),
+            [
+                ("unrelated", "normal"),
+                ("unrelated", "deferred"),
+                ("unrelated", "nested"),
+            ]
+        );
+        observations.borrow_mut().clear();
+
+        window
+            .update(cx, |root, _, cx| {
+                root.mounted = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(panel_render_count.get(), 3);
+        assert_eq!(unrelated_render_count.get(), 1);
+        assert_eq!(
+            observations.borrow().as_slice(),
+            [
+                ("normal", "normal"),
+                ("unrelated", "normal"),
+                ("normal", "deferred"),
+                ("unrelated", "deferred"),
+                ("normal", "nested"),
+                ("unrelated", "nested"),
+            ]
+        );
     }
 }

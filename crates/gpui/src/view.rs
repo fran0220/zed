@@ -285,6 +285,9 @@ impl<V: View> IntoElement for ViewElement<V> {
 struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+    // A failed retryable prepaint can leave type-erased element state in `next_frame`; ranges from
+    // that speculative frame must never be interpreted as indices into `rendered_frame`.
+    frame_generation: u64,
     cache_key: ViewElementCacheKey,
     accessed_entities: FxHashSet<EntityId>,
 }
@@ -384,6 +387,7 @@ impl<V: View> Element for ViewElement<V> {
                         let text_style = window.text_style();
 
                         if let Some(mut element_state) = element_state
+                            && element_state.frame_generation == window.rendered_frame.generation
                             && element_state.cache_key.bounds == bounds
                             && element_state.cache_key.content_mask == content_mask
                             && element_state.cache_key.text_style == text_style
@@ -396,6 +400,7 @@ impl<V: View> Element for ViewElement<V> {
                                 .extend_accessed(&element_state.accessed_entities);
                             let prepaint_end = window.prepaint_index();
                             element_state.prepaint_range = prepaint_start..prepaint_end;
+                            element_state.frame_generation = window.next_frame.generation;
 
                             return (None, element_state);
                         }
@@ -423,6 +428,7 @@ impl<V: View> Element for ViewElement<V> {
                                 accessed_entities,
                                 prepaint_range: prepaint_start..prepaint_end,
                                 paint_range: PaintIndex::default()..PaintIndex::default(),
+                                frame_generation: window.next_frame.generation,
                                 cache_key: ViewElementCacheKey {
                                     bounds,
                                     content_mask,

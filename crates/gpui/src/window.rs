@@ -50,6 +50,7 @@ use std::{
     marker::PhantomData,
     mem,
     ops::{DerefMut, Range},
+    panic::{self, AssertUnwindSafe},
     rc::Rc,
     sync::{
         Arc, Weak,
@@ -237,6 +238,78 @@ impl WindowInvalidator {
 }
 
 type AnyObserver = Box<dyn FnMut(&mut Window, &mut App) -> bool + 'static>;
+
+type PrepaintObserver = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+type FrameOutcomeCallback = Box<dyn FnOnce(FrameOutcome) + 'static>;
+
+/// The outcome of building a window frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameOutcome {
+    /// The frame finished building and became the window's rendered frame.
+    Committed,
+    /// The draw lifecycle exited without completing successfully. If a listener unwinds after the
+    /// rendered-frame swap, the swapped frame is not rolled back.
+    Aborted,
+}
+
+struct FrameOutcomeGuard {
+    callbacks: Rc<RefCell<Vec<FrameOutcomeCallback>>>,
+    completed: bool,
+}
+
+struct PrepaintObserverRunGuard(Rc<Cell<bool>>);
+
+impl Drop for PrepaintObserverRunGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+impl FrameOutcomeGuard {
+    fn new(callbacks: Rc<RefCell<Vec<FrameOutcomeCallback>>>) -> Self {
+        assert!(
+            callbacks.borrow().is_empty(),
+            "frame outcome callbacks remained after the previous draw"
+        );
+        Self {
+            callbacks,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self, outcome: FrameOutcome) {
+        self.completed = true;
+        Self::run_callbacks(&self.callbacks, outcome);
+    }
+
+    fn run_callbacks(callbacks: &RefCell<Vec<FrameOutcomeCallback>>, outcome: FrameOutcome) {
+        let callbacks = mem::take(&mut *callbacks.borrow_mut());
+        let mut first_panic = None;
+        for callback in callbacks {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| callback(outcome)))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+
+        if let Some(payload) = first_panic {
+            if std::thread::panicking() {
+                log::error!("frame outcome callback panicked while another panic was unwinding");
+            } else {
+                panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+impl Drop for FrameOutcomeGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            Self::run_callbacks(&self.callbacks, FrameOutcome::Aborted);
+        }
+    }
+}
 
 pub(crate) type AnyWindowFocusListener =
     Box<dyn FnMut(&WindowFocusEvent, &mut Window, &mut App) -> bool + 'static>;
@@ -927,6 +1000,7 @@ pub(crate) struct DeferredDraw {
 }
 
 pub(crate) struct Frame {
+    pub(crate) generation: u64,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -941,6 +1015,7 @@ pub(crate) struct Frame {
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
+    prepaint_observers: Vec<PrepaintObserver>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
@@ -958,6 +1033,7 @@ pub(crate) struct PrepaintStateIndex {
     deferred_draws_index: usize,
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
+    prepaint_observers_index: usize,
     line_layout_index: LineLayoutIndex,
 }
 
@@ -975,6 +1051,7 @@ pub(crate) struct PaintIndex {
 impl Frame {
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
+            generation: 0,
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -988,6 +1065,7 @@ impl Frame {
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
+            prepaint_observers: Vec::new(),
             cursor_styles: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
@@ -1011,6 +1089,7 @@ impl Frame {
         self.overlay_scene_start = 0;
         self.input_handlers.clear();
         self.tooltip_requests.clear();
+        self.prepaint_observers.clear();
         self.cursor_styles.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
@@ -1076,6 +1155,14 @@ impl Frame {
     }
 
     pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
+        let accessed_element_states = self
+            .accessed_element_states
+            .iter()
+            .cloned()
+            .collect::<FxHashSet<_>>();
+        self.element_states
+            .retain(|key, _| accessed_element_states.contains(key));
+
         for element_state_key in &self.accessed_element_states {
             if let Some((element_state_key, element_state)) =
                 prev_frame.element_states.remove_entry(element_state_key)
@@ -1129,6 +1216,8 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    frame_outcome_callbacks: Rc<RefCell<Vec<FrameOutcomeCallback>>>,
+    prepaint_observers_running: Rc<Cell<bool>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
@@ -1878,6 +1967,8 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            frame_outcome_callbacks: Rc::default(),
+            prepaint_observers_running: Rc::default(),
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -2066,6 +2157,39 @@ impl Window {
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;
+    }
+
+    /// Registers a reusable observation to run after the current frame's prepaint is complete.
+    ///
+    /// Observations run in registration order. They are retained as part of cached prepaint state,
+    /// so an observation runs once when its element is prepainted normally and once whenever that
+    /// exact cached subtree is reused. It does not run when the subtree is no longer mounted.
+    pub fn observe_prepaint(&mut self, observer: impl Fn(&mut Window, &mut App) + 'static) {
+        self.invalidator.debug_assert_prepaint();
+        assert!(
+            !self.prepaint_observers_running.get(),
+            "prepaint observations cannot register other prepaint observations"
+        );
+        self.next_frame.prepaint_observers.push(Rc::new(observer));
+    }
+
+    /// Registers a callback for the outcome of the frame currently being built.
+    ///
+    /// Callbacks run once in registration order. A frame is [`FrameOutcome::Committed`] only after
+    /// all painting and accessibility finalization complete, the scene finishes, and the rendered
+    /// frame is swapped. Any earlier unwind or window removal reports [`FrameOutcome::Aborted`]. If
+    /// a callback panics, the remaining callbacks still run before the first panic is propagated.
+    pub fn on_current_frame_outcome(&mut self, callback: impl FnOnce(FrameOutcome) + 'static) {
+        assert!(
+            matches!(
+                self.invalidator.inner.borrow().draw_phase,
+                DrawPhase::Prepaint | DrawPhase::Paint
+            ),
+            "frame outcome callbacks can only be registered while building a frame"
+        );
+        self.frame_outcome_callbacks
+            .borrow_mut()
+            .push(Box::new(callback));
     }
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
@@ -2860,6 +2984,8 @@ impl Window {
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        let frame_outcome = FrameOutcomeGuard::new(self.frame_outcome_callbacks.clone());
+        self.next_frame.generation = self.rendered_frame.generation.wrapping_add(1);
 
         self.invalidate_entities();
         cx.entities.clear_accessed();
@@ -2886,6 +3012,12 @@ impl Window {
         }
         if !cx.mode.skip_drawing() {
             self.draw_roots(cx);
+        }
+        if self.removed {
+            self.invalidator.set_phase(DrawPhase::None);
+            self.next_frame.clear();
+            frame_outcome.complete(FrameOutcome::Aborted);
+            return arena_scope.exit(&cx.element_arena);
         }
         self.dirty_views.clear();
         self.next_frame.window_active = self.active.get();
@@ -2972,6 +3104,12 @@ impl Window {
                 draw_end: Instant::now(),
             });
         }
+
+        frame_outcome.complete(if self.removed {
+            FrameOutcome::Aborted
+        } else {
+            FrameOutcome::Committed
+        });
 
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
@@ -3095,6 +3233,13 @@ impl Window {
             cx.active_drag = Some(active_drag);
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
+        }
+
+        let prepaint_observers = self.next_frame.prepaint_observers.clone();
+        self.prepaint_observers_running.set(true);
+        let _observer_run_guard = PrepaintObserverRunGuard(self.prepaint_observers_running.clone());
+        for observer in prepaint_observers {
+            observer(self, cx);
         }
 
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
@@ -3345,6 +3490,7 @@ impl Window {
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
+            prepaint_observers_index: self.next_frame.prepaint_observers.len(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
@@ -3366,6 +3512,12 @@ impl Window {
                 ..range.end.accessed_element_states_index]
                 .iter()
                 .map(|(id, type_id)| (id.clone(), *type_id)),
+        );
+        self.next_frame.prepaint_observers.extend(
+            self.rendered_frame.prepaint_observers
+                [range.start.prepaint_observers_index..range.end.prepaint_observers_index]
+                .iter()
+                .cloned(),
         );
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
@@ -3605,6 +3757,8 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let frame_outcome_callbacks_index = self.frame_outcome_callbacks.borrow().len();
+        let a11y_checkpoint = self.a11y.prepaint_checkpoint();
         let result = f(self);
         if result.is_err() {
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
@@ -3620,6 +3774,13 @@ impl Window {
             self.next_frame
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
+            self.next_frame
+                .prepaint_observers
+                .truncate(index.prepaint_observers_index);
+            self.frame_outcome_callbacks
+                .borrow_mut()
+                .truncate(frame_outcome_callbacks_index);
+            self.a11y.restore_prepaint_checkpoint(a11y_checkpoint);
             self.text_system.truncate_layouts(index.line_layout_index);
         }
         result
@@ -7000,18 +7161,26 @@ pub fn outline(
 #[cfg(test)]
 mod tests {
     use std::{
+        any::TypeId,
         cell::{Cell, RefCell},
+        panic::{self, AssertUnwindSafe},
         path::PathBuf,
         rc::Rc,
+        sync::Arc,
     };
 
+    use accesskit::{Node, NodeId, Role};
+
     use crate::{
-        AnyWindowHandle, AppContext as _, Bounds, Context, DragMoveEvent, Empty,
-        ExternalDragPayload, FileDragPaths, FocusHandle, InputEvent as _, InteractiveElement as _,
-        IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-        Render, StatefulInteractiveElement as _, Styled, TestAppContext, Window, WindowAppearance,
-        WindowOptions, canvas, div, point, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, Context, DragMoveEvent, ElementId, Empty,
+        ExternalDragPayload, FileDragPaths, FocusHandle, GlobalElementId, InputEvent as _,
+        InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+        ParentElement, Pixels, Point, Render, StatefulInteractiveElement as _, Styled,
+        TestAppContext, Window, WindowAppearance, WindowOptions, canvas, deferred, div, point, px,
+        size,
     };
+
+    use super::{ElementStateBox, FrameOutcome};
 
     struct EmptyView;
 
@@ -7019,6 +7188,443 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FrameFailureStage {
+        None,
+        Layout,
+        Prepaint,
+        Paint,
+        DeferredPaint,
+        NestedDeferredPaint,
+        A11yFinalize,
+        Remove,
+        DuplicateA11yNode,
+        DuplicateA11yRoot,
+        CallbackPanic,
+        AbortCallbackPanic,
+    }
+
+    struct FrameOutcomeView {
+        stage: Rc<Cell<FrameFailureStage>>,
+        events: Rc<RefCell<Vec<FrameOutcome>>>,
+        painted: Rc<Cell<bool>>,
+    }
+
+    impl Render for FrameOutcomeView {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let events = self.events.clone();
+            let stage = self.stage.get();
+            window.on_current_frame_outcome(move |outcome| {
+                events.borrow_mut().push(outcome);
+                if matches!(
+                    stage,
+                    FrameFailureStage::CallbackPanic | FrameFailureStage::AbortCallbackPanic
+                ) {
+                    panic!("frame outcome callback panic");
+                }
+            });
+            if matches!(
+                stage,
+                FrameFailureStage::CallbackPanic | FrameFailureStage::AbortCallbackPanic
+            ) {
+                let events = self.events.clone();
+                window.on_current_frame_outcome(move |outcome| {
+                    events.borrow_mut().push(outcome);
+                });
+            }
+
+            match stage {
+                FrameFailureStage::Layout => panic!("layout failure"),
+                FrameFailureStage::Prepaint => {
+                    canvas(|_, _, _| panic!("prepaint failure"), |_, _, _, _| {}).into_any_element()
+                }
+                FrameFailureStage::Paint => {
+                    canvas(|_, _, _| {}, |_, _, _, _| panic!("paint failure")).into_any_element()
+                }
+                FrameFailureStage::DeferredPaint => div()
+                    .child(deferred(canvas(
+                        |_, _, _| {},
+                        |_, _, _, _| panic!("deferred paint failure"),
+                    )))
+                    .into_any_element(),
+                FrameFailureStage::NestedDeferredPaint => div()
+                    .child(deferred(div().child(deferred(canvas(
+                        |_, _, _| {},
+                        |_, _, _, _| panic!("nested deferred paint failure"),
+                    )))))
+                    .into_any_element(),
+                FrameFailureStage::A11yFinalize => {
+                    window.a11y.fail_finalize();
+                    div().into_any_element()
+                }
+                FrameFailureStage::Remove => {
+                    canvas(|_, window, _| window.remove_window(), |_, _, _, _| {})
+                        .into_any_element()
+                }
+                FrameFailureStage::DuplicateA11yNode => div()
+                    .child(div().id("duplicate").role(Role::Button))
+                    .child(div().id("duplicate").role(Role::Button))
+                    .into_any_element(),
+                FrameFailureStage::DuplicateA11yRoot => div()
+                    .id("synthetic-root-parent")
+                    .role(Role::Button)
+                    .a11y_synthetic_children(|builder| {
+                        builder.push_child(NodeId(0), Node::new(Role::Button));
+                    })
+                    .into_any_element(),
+                FrameFailureStage::AbortCallbackPanic => {
+                    canvas(|_, _, _| {}, |_, _, _, _| panic!("original paint failure"))
+                        .into_any_element()
+                }
+                FrameFailureStage::None | FrameFailureStage::CallbackPanic => {
+                    let painted = self.painted.clone();
+                    canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true)).into_any_element()
+                }
+            }
+        }
+    }
+
+    fn frame_outcome_window(
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Rc<Cell<FrameFailureStage>>,
+        Rc<RefCell<Vec<FrameOutcome>>>,
+        Rc<Cell<bool>>,
+    ) {
+        let stage = Rc::new(Cell::new(FrameFailureStage::None));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let painted = Rc::new(Cell::new(false));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let stage = stage.clone();
+                let events = events.clone();
+                let painted = painted.clone();
+                move |_, _| FrameOutcomeView {
+                    stage,
+                    events,
+                    painted,
+                }
+            })
+            .into();
+        events.borrow_mut().clear();
+        painted.set(false);
+        (window, stage, events, painted)
+    }
+
+    #[test]
+    fn frame_outcome_commits_once_after_paint_and_swap() {
+        let mut cx = TestAppContext::single();
+        let (window, _, events, painted) = frame_outcome_window(&mut cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        assert!(painted.get());
+        assert_eq!(events.borrow().as_slice(), [FrameOutcome::Committed]);
+    }
+
+    #[test]
+    fn frame_finish_discards_element_state_from_failed_prepaint_attempts() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| EmptyView);
+        let global_id = GlobalElementId(Arc::from([ElementId::Name("state".into())]));
+        let accepted_key = (global_id.clone(), TypeId::of::<u8>());
+        let discarded_key = (global_id, TypeId::of::<u16>());
+
+        cx.update_window(window.into(), |_, window, _| {
+            window.next_frame.element_states.insert(
+                accepted_key.clone(),
+                ElementStateBox {
+                    inner: Box::new(Some(1_u8)),
+                    #[cfg(debug_assertions)]
+                    type_name: std::any::type_name::<u8>(),
+                },
+            );
+            window.next_frame.element_states.insert(
+                discarded_key.clone(),
+                ElementStateBox {
+                    inner: Box::new(Some(1_u16)),
+                    #[cfg(debug_assertions)]
+                    type_name: std::any::type_name::<u16>(),
+                },
+            );
+            window
+                .next_frame
+                .accessed_element_states
+                .push(accepted_key.clone());
+
+            let Window {
+                next_frame,
+                rendered_frame,
+                ..
+            } = window;
+            next_frame.finish(rendered_frame);
+
+            assert!(next_frame.element_states.contains_key(&accepted_key));
+            assert!(!next_frame.element_states.contains_key(&discarded_key));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn frame_outcome_aborts_once_for_each_draw_failure_stage() {
+        for stage in [
+            FrameFailureStage::Layout,
+            FrameFailureStage::Prepaint,
+            FrameFailureStage::Paint,
+            FrameFailureStage::DeferredPaint,
+            FrameFailureStage::NestedDeferredPaint,
+        ] {
+            let mut cx = TestAppContext::single();
+            let (window, current_stage, events, _) = frame_outcome_window(&mut cx);
+            current_stage.set(stage);
+
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+            }));
+            assert!(result.is_err(), "{stage:?} did not panic");
+            assert_eq!(
+                events.borrow().as_slice(),
+                [FrameOutcome::Aborted],
+                "wrong outcome for {stage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_outcome_aborts_once_when_window_is_removed() {
+        let mut cx = TestAppContext::single();
+        let (window, stage, events, _) = frame_outcome_window(&mut cx);
+        stage.set(FrameFailureStage::Remove);
+
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        assert_eq!(events.borrow().as_slice(), [FrameOutcome::Aborted]);
+    }
+
+    struct RemovesWindowAfterSwap {
+        focus: FocusHandle,
+        outcomes: Rc<RefCell<Vec<FrameOutcome>>>,
+    }
+
+    impl Render for RemovesWindowAfterSwap {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let outcomes = self.outcomes.clone();
+            window.on_current_frame_outcome(move |outcome| {
+                outcomes.borrow_mut().push(outcome);
+            });
+            div().track_focus(&self.focus)
+        }
+    }
+
+    #[gpui::test]
+    fn frame_outcome_aborts_once_when_focus_listener_removes_window_after_swap(
+        cx: &mut TestAppContext,
+    ) {
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let removed = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let outcomes = outcomes.clone();
+            let removed = removed.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                cx.on_focus(&focus, window, move |_, window, _| {
+                    removed.set(true);
+                    window.remove_window();
+                })
+                .detach();
+                RemovesWindowAfterSwap { focus, outcomes }
+            }
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        outcomes.borrow_mut().clear();
+
+        window
+            .update(cx, |view, window, cx| {
+                window.focus(&view.focus, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(removed.get());
+        assert_eq!(outcomes.borrow().as_slice(), [FrameOutcome::Aborted]);
+    }
+
+    #[test]
+    fn frame_outcome_aborts_once_when_accessibility_finalize_unwinds() {
+        let mut cx = TestAppContext::single();
+        let (window, stage, events, _) = frame_outcome_window(&mut cx);
+        cx.activate_accessibility(window);
+        events.borrow_mut().clear();
+        stage.set(FrameFailureStage::A11yFinalize);
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(events.borrow().as_slice(), [FrameOutcome::Aborted]);
+    }
+
+    #[test]
+    fn frame_outcome_callback_panic_does_not_skip_later_callbacks() {
+        let mut cx = TestAppContext::single();
+        let (window, stage, events, _) = frame_outcome_window(&mut cx);
+        stage.set(FrameFailureStage::CallbackPanic);
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            events.borrow().as_slice(),
+            [FrameOutcome::Committed, FrameOutcome::Committed]
+        );
+    }
+
+    #[test]
+    fn abort_callback_panic_does_not_skip_callbacks_or_replace_original_panic() {
+        let mut cx = TestAppContext::single();
+        let (window, stage, events, _) = frame_outcome_window(&mut cx);
+        stage.set(FrameFailureStage::AbortCallbackPanic);
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+        }));
+        let panic = result.expect_err("paint did not panic");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied());
+        assert_eq!(message, Some("original paint failure"));
+        assert_eq!(
+            events.borrow().as_slice(),
+            [FrameOutcome::Aborted, FrameOutcome::Aborted]
+        );
+    }
+
+    struct TransactionObservationView {
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for TransactionObservationView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let events = self.events.clone();
+            canvas(
+                move |_, window, _| {
+                    let rejected_observation_events = events.clone();
+                    let rejected_outcome_events = events.clone();
+                    let rejected: Result<(), ()> = window.transact(|window| {
+                        window.observe_prepaint(move |_, _| {
+                            rejected_observation_events
+                                .borrow_mut()
+                                .push("rejected observation");
+                        });
+                        window.on_current_frame_outcome(move |_| {
+                            rejected_outcome_events
+                                .borrow_mut()
+                                .push("rejected outcome");
+                        });
+                        Err(())
+                    });
+                    assert!(rejected.is_err());
+
+                    let accepted_observation_events = events.clone();
+                    window.observe_prepaint(move |_, _| {
+                        accepted_observation_events
+                            .borrow_mut()
+                            .push("accepted observation");
+                    });
+                    let accepted_outcome_events = events.clone();
+                    window.on_current_frame_outcome(move |outcome| {
+                        assert_eq!(outcome, FrameOutcome::Committed);
+                        accepted_outcome_events
+                            .borrow_mut()
+                            .push("accepted outcome");
+                    });
+                },
+                |_, _, _, _| {},
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn failed_prepaint_transaction_discards_observations_and_outcome_callbacks(
+        cx: &mut TestAppContext,
+    ) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.add_window({
+            let events = events.clone();
+            move |_, _| TransactionObservationView { events }
+        });
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["accepted observation", "accepted outcome"]
+        );
+    }
+
+    #[test]
+    fn duplicate_real_accessibility_nodes_abort_the_frame() {
+        let mut cx = TestAppContext::single();
+        let (window, stage, events, _) = frame_outcome_window(&mut cx);
+        cx.activate_accessibility(window);
+        events.borrow_mut().clear();
+        stage.set(FrameFailureStage::DuplicateA11yNode);
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+        }));
+        let panic = result.expect_err("duplicate accessibility nodes did not fail the frame");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied());
+        assert!(message.is_some_and(|message| message.contains("Duplicate a11y node id")));
+        assert_eq!(events.borrow().as_slice(), [FrameOutcome::Aborted]);
+    }
+
+    #[test]
+    fn duplicate_accessibility_root_id_aborts_the_frame() {
+        let mut cx = TestAppContext::single();
+        let (window, stage, events, _) = frame_outcome_window(&mut cx);
+        cx.activate_accessibility(window);
+        events.borrow_mut().clear();
+        stage.set(FrameFailureStage::DuplicateA11yRoot);
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+        }));
+        let panic = result.expect_err("duplicate accessibility root id did not fail the frame");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied());
+        assert!(message.is_some_and(|message| message.contains("Duplicate a11y node id")));
+        assert_eq!(events.borrow().as_slice(), [FrameOutcome::Aborted]);
     }
 
     struct OpensWindowOnPaint {

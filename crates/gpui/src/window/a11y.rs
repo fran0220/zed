@@ -158,9 +158,18 @@ pub(crate) struct A11y {
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
+    #[cfg(test)]
+    fail_finalize: bool,
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
+}
+
+pub(crate) struct A11yPrepaintCheckpoint {
+    nodes: A11yNodeBuilder,
+    focus_ids: FxHashMap<NodeId, FocusId>,
+    node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
+    last_focus_without_node: Option<FocusId>,
 }
 
 impl A11y {
@@ -180,6 +189,8 @@ impl A11y {
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
+            #[cfg(test)]
+            fail_finalize: false,
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
         }
@@ -289,8 +300,33 @@ impl A11y {
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
+    pub(crate) fn prepaint_checkpoint(&self) -> Option<A11yPrepaintCheckpoint> {
+        self.is_active().then(|| A11yPrepaintCheckpoint {
+            nodes: self.nodes.clone(),
+            focus_ids: self.focus_ids.clone(),
+            node_bounds: self.node_bounds.clone(),
+            last_focus_without_node: self.last_focus_without_node,
+        })
+    }
+
+    pub(crate) fn restore_prepaint_checkpoint(
+        &mut self,
+        checkpoint: Option<A11yPrepaintCheckpoint>,
+    ) {
+        if let Some(checkpoint) = checkpoint {
+            self.nodes = checkpoint.nodes;
+            self.focus_ids = checkpoint.focus_ids;
+            self.node_bounds = checkpoint.node_bounds;
+            self.last_focus_without_node = checkpoint.last_focus_without_node;
+        }
+    }
+
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_finalize) {
+            panic!("injected accessibility finalize failure");
+        }
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
@@ -302,6 +338,11 @@ impl A11y {
         #[cfg(debug_assertions)]
         self.debug.capture_node_info(&self.nodes.node_info);
         update
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_finalize(&mut self) {
+        self.fail_finalize = true;
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
@@ -351,8 +392,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
 
     /// Append a synthetic leaf node as a child of this element's node.
     ///
-    /// Returns `false` if a node with this id is already present in the tree,
-    /// in which case the node is discarded.
+    /// Panics if a node with this id is already present in the tree.
     pub fn push_child(&mut self, id: NodeId, node: accesskit::Node) -> bool {
         let pushed = self.nodes.push_leaf(id, node);
         #[cfg(debug_assertions)]
@@ -378,6 +418,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct A11yNodeBuilder {
     ids_stack: SmallVec<[NodeId; 16]>,
     nodes_stack: SmallVec<[accesskit::Node; 16]>,
@@ -422,11 +463,7 @@ impl A11yNodeBuilder {
         debug_assert!(!self.ids_stack.is_empty(), "node pushed before push_root");
 
         if !self.seen_ids.insert(id) {
-            debug_assert!(
-                false,
-                "Duplicate a11y node id: {id:?}. In a release build, this node would be silently discarded from the a11y tree."
-            );
-            return false;
+            panic!("Duplicate a11y node id: {id:?}");
         }
 
         true
@@ -495,6 +532,7 @@ impl A11yNodeBuilder {
 
         self.ids_stack.push(ROOT_NODE_ID);
         self.nodes_stack.push(root_node);
+        self.seen_ids.insert(ROOT_NODE_ID);
         self.focus = None;
         self.active_descendant = None;
     }
@@ -666,6 +704,20 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame();
         a11y
+    }
+
+    #[test]
+    fn restoring_prepaint_checkpoint_discards_speculative_nodes() {
+        let mut a11y = new_a11y();
+        a11y.sync_active_flag();
+        let node = NodeId(1);
+        let checkpoint = a11y.prepaint_checkpoint();
+
+        assert!(a11y.nodes.push(node, test_node()));
+        a11y.nodes.pop();
+        a11y.restore_prepaint_checkpoint(checkpoint);
+
+        assert!(a11y.nodes.push(node, test_node()));
     }
 
     #[test]
