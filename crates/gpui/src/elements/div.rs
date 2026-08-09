@@ -135,6 +135,32 @@ impl Interactivity {
             }));
     }
 
+    /// Bind the given callback to the mouse down event for the given mouse button, and capture
+    /// the pointer for this element until the next mouse up event.
+    ///
+    /// While captured, mouse move and mouse up listeners on this element continue to receive
+    /// events when the pointer is outside its bounds. The pointer is captured before `listener`
+    /// runs and [`Window`] releases it automatically after dispatching the mouse up event.
+    ///
+    /// The imperative API equivalent of
+    /// [`InteractiveElement::on_mouse_down_with_pointer_capture`].
+    pub fn on_mouse_down_with_pointer_capture(
+        &mut self,
+        button: MouseButton,
+        listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_down_listeners
+            .push(Box::new(move |event, phase, hitbox, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == button
+                    && hitbox.is_hovered(window)
+                {
+                    window.capture_pointer(hitbox.id);
+                    (listener)(event, window, cx)
+                }
+            }));
+    }
+
     /// Bind the given callback to the mouse down event for any button, during the capture phase.
     /// The imperative API equivalent of [`InteractiveElement::capture_any_mouse_down`].
     ///
@@ -834,6 +860,24 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().on_mouse_down(button, listener);
+        self
+    }
+
+    /// Bind the given callback to the mouse down event for the given mouse button, and capture
+    /// the pointer for this element until the next mouse up event.
+    ///
+    /// While captured, mouse move and mouse up listeners on this element continue to receive
+    /// events when the pointer is outside its bounds. The pointer is captured before `listener`
+    /// runs and [`Window`] releases it automatically after dispatching the mouse up event.
+    ///
+    /// The fluent API equivalent of [`Interactivity::on_mouse_down_with_pointer_capture`].
+    fn on_mouse_down_with_pointer_capture(
+        mut self,
+        button: MouseButton,
+        listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity()
+            .on_mouse_down_with_pointer_capture(button, listener);
         self
     }
 
@@ -4270,10 +4314,85 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, MouseMoveEvent,
-        TestAppContext, canvas, util::FluentBuilder as _,
+        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, Modifiers,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, canvas,
+        util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
+
+    struct PointerCaptureTestView {
+        moves: Rc<Cell<usize>>,
+        ups: Rc<Cell<usize>>,
+    }
+
+    impl Render for PointerCaptureTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let moves = self.moves.clone();
+            let ups = self.ups.clone();
+            div().size_full().child(
+                div()
+                    .size(px(50.))
+                    .on_mouse_down_with_pointer_capture(MouseButton::Left, |_, _, _| {})
+                    .on_mouse_move(move |_, _, _| moves.set(moves.get() + 1))
+                    .on_mouse_up(MouseButton::Left, move |_, _, _| ups.set(ups.get() + 1)),
+            )
+        }
+    }
+
+    #[test]
+    fn pointer_capture_delivers_move_and_up_outside_the_element() {
+        let mut cx = TestAppContext::single();
+        let moves = Rc::new(Cell::new(0));
+        let ups = Rc::new(Cell::new(0));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let moves = moves.clone();
+                let ups = ups.clone();
+                move |_, _| PointerCaptureTestView { moves, ups }
+            })
+            .into();
+
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(25.), px(25.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(window.captured_hitbox().is_some());
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(75.), px(75.)),
+                    modifiers: Modifiers::none(),
+                    pressed_button: Some(MouseButton::Left),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(75.), px(75.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(window.captured_hitbox().is_none());
+        })
+        .unwrap();
+
+        assert_eq!(moves.get(), 1);
+        assert_eq!(ups.get(), 1);
+    }
 
     struct GroupHoverTestView {
         render_count: Rc<Cell<usize>>,
