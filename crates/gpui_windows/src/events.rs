@@ -427,31 +427,47 @@ impl WindowsWindowInner {
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
-
-        if let Some(mut callback) = self.state.callbacks.input.take() {
-            let mut cursor_position = POINT::default();
-            unsafe {
-                GetCursorPos(&mut cursor_position).ok().log_err();
-                ScreenToClient(handle, &mut cursor_position).ok().log_err();
-            }
-            callback(PlatformInput::MouseExited(MouseExitEvent {
-                position: logical_point(
-                    cursor_position.x as f32,
-                    cursor_position.y as f32,
-                    self.state.scale_factor.get(),
-                ),
-                pressed_button: None,
-                modifiers: current_modifiers(),
-            }));
-            self.state.callbacks.input.set(Some(callback));
-        }
-
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
                 .callbacks
                 .hovered_status_change
                 .set(Some(callback));
+        }
+
+        let mut cursor_position = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor_position) }
+            .context("retrieve cursor position for mouse exit")
+            .log_err()
+            .is_none()
+        {
+            return Some(0);
+        }
+
+        let pointer_window = unsafe { WindowFromPoint(cursor_position) };
+        if pointer_window == handle || unsafe { IsChild(handle, pointer_window).as_bool() } {
+            return Some(0);
+        }
+
+        if unsafe { ScreenToClient(handle, &mut cursor_position).ok() }
+            .context("convert mouse exit position to client coordinates")
+            .log_err()
+            .is_none()
+        {
+            return Some(0);
+        }
+
+        if let Some(mut callback) = self.state.callbacks.input.take() {
+            callback(PlatformInput::MouseExited(MouseExitEvent {
+                position: logical_point(
+                    cursor_position.x as f32,
+                    cursor_position.y as f32,
+                    self.state.scale_factor.get(),
+                ),
+                pressed_button: current_pressed_mouse_button(),
+                modifiers: current_modifiers(),
+            }));
+            self.state.callbacks.input.set(Some(callback));
         }
 
         Some(0)
@@ -1750,6 +1766,22 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
 #[inline]
 fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
+}
+
+fn current_pressed_mouse_button() -> Option<MouseButton> {
+    if is_virtual_key_pressed(VK_LBUTTON) {
+        Some(MouseButton::Left)
+    } else if is_virtual_key_pressed(VK_RBUTTON) {
+        Some(MouseButton::Right)
+    } else if is_virtual_key_pressed(VK_MBUTTON) {
+        Some(MouseButton::Middle)
+    } else if is_virtual_key_pressed(VK_XBUTTON1) {
+        Some(MouseButton::Navigate(NavigationDirection::Back))
+    } else if is_virtual_key_pressed(VK_XBUTTON2) {
+        Some(MouseButton::Navigate(NavigationDirection::Forward))
+    } else {
+        None
+    }
 }
 
 #[inline]
