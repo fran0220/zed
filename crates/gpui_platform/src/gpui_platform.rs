@@ -96,6 +96,68 @@ pub fn current_headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRende
     }
 }
 
+/// Returns a text system for tests whose font database initially contains no fonts.
+///
+/// The fallback family is used after callers register bundled font data with
+/// [`gpui::PlatformTextSystem::add_fonts`]. System fonts are never loaded.
+#[cfg(feature = "test-support")]
+pub fn test_text_system(fallback_family: &str) -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(
+        fallback_family,
+    ))
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod test_text_system_tests {
+    use std::borrow::Cow;
+
+    use gpui::{DevicePixels, RenderGlyphParams, font, point, px};
+
+    use super::test_text_system;
+
+    const IBM_PLEX_SANS: &[u8] =
+        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+
+    #[test]
+    fn font_database_starts_empty() {
+        let text_system = test_text_system("IBM Plex Sans");
+
+        assert!(text_system.all_font_names().is_empty());
+        assert!(text_system.font_id(&font("Arial")).is_err());
+    }
+
+    #[test]
+    fn registered_font_has_rasterized_glyphs() -> gpui::Result<()> {
+        let text_system = test_text_system("IBM Plex Sans");
+        text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX_SANS)])?;
+
+        let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+        let glyph_id = text_system
+            .glyph_for_char(font_id, 'A')
+            .ok_or_else(|| std::io::Error::other("IBM Plex Sans has no glyph for 'A'"))?;
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: px(18.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+
+        let bounds = text_system.glyph_raster_bounds(&params)?;
+        assert!(bounds.size.width > DevicePixels(0));
+        assert!(bounds.size.height > DevicePixels(0));
+
+        let (size, bytes) = text_system.rasterize_glyph(&params, bounds)?;
+        assert_eq!(size, bounds.size);
+        assert!(!bytes.is_empty());
+
+        Ok(())
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
