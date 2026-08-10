@@ -214,7 +214,7 @@ def main():
             print("PASS forced WebGPU: rendered div/text, retained canvas, pointer click")
             run_case(chrome, base_url, "backend=auto", "webgpu")
             print("PASS Auto -> WebGPU: rendered div/text, retained canvas, pointer click")
-        print("PASS accessibility mirror: role, focus and DPR-adjusted bounds")
+        print("PASS accessibility mirror: role, focus ownership and canvas-adjusted bounds")
         print("PASS response headers: COOP/COEP; crossOriginIsolated=true")
     finally:
         server.shutdown()

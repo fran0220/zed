@@ -63,6 +63,10 @@
                                 (edge) => Math.abs(canvasBounds[edge] - accessibilityBounds[edge]) <= 1,
                             );
                             if (!boundsMatch) throw new Error("accessibility bounds do not match the canvas");
+                            const gpuiInput = document.querySelector("body > input");
+                            if (document.activeElement !== gpuiInput) {
+                                throw new Error("passive accessibility synchronization stole GPUI input focus");
+                            }
                             accessibilityButton.focus();
                             await waitFor(() => document.activeElement === accessibilityButton);
                             document.body.dataset.gpuiA11y = "pass";

@@ -326,7 +326,7 @@ impl WebWindow {
                 |callback| callback(new_size, dpr_f32),
             );
             if let Some(mirror) = inner.accessibility.borrow().as_ref() {
-                if let Err(error) = mirror.align_to_canvas() {
+                if let Err(error) = mirror.align_to_canvas(Some((clamped_width, clamped_height))) {
                     log::error!("Failed to align web accessibility mirror after resize: {error:#}");
                 }
             }
@@ -335,6 +335,13 @@ impl WebWindow {
 }
 
 impl WebWindowInner {
+    fn accessibility_backing_size(&self) -> Option<(u32, u32)> {
+        self.pending_physical_size.get().or_else(|| {
+            let observed = self.last_physical_size.get();
+            (observed.0 > 0 && observed.1 > 0).then(|| (self.canvas.width(), self.canvas.height()))
+        })
+    }
+
     /// Invokes a registered callback with take/call/restore semantics.
     ///
     /// The callback is removed from the slot for the duration of the call, so
@@ -851,16 +858,18 @@ impl PlatformWindow for WebWindow {
     }
 
     fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
+        let backing_size = self.inner.accessibility_backing_size();
         if let Some(mirror) = self.inner.accessibility.borrow_mut().as_mut() {
-            if let Err(error) = mirror.update(tree_update) {
+            if let Err(error) = mirror.update(tree_update, backing_size) {
                 log::error!("Failed to update web accessibility mirror: {error:#}");
             }
         }
     }
 
     fn a11y_update_window_bounds(&self) {
+        let backing_size = self.inner.accessibility_backing_size();
         if let Some(mirror) = self.inner.accessibility.borrow().as_ref() {
-            if let Err(error) = mirror.align_to_canvas() {
+            if let Err(error) = mirror.align_to_canvas(backing_size) {
                 log::error!("Failed to align web accessibility mirror: {error:#}");
             }
         }

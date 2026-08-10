@@ -88,15 +88,20 @@ impl AccessibilityMirror {
             syncing_focus: Rc::new(Cell::new(false)),
             selections: Rc::new(RefCell::new(HashMap::new())),
         };
-        mirror.align_to_canvas()?;
+        mirror.align_to_canvas(None)?;
         if let Some(update) = activation() {
-            mirror.update(update)?;
+            mirror.update(update, None)?;
         }
         Ok(mirror)
     }
 
-    pub(crate) fn align_to_canvas(&self) -> Result<()> {
+    pub(crate) fn align_to_canvas(&self, backing_size: Option<(u32, u32)>) -> Result<()> {
         let rect = self.canvas.get_bounding_client_rect();
+        let scale = canvas_scale(
+            &rect,
+            backing_size,
+            self.browser_window.device_pixel_ratio(),
+        );
         set_styles(
             &self.container,
             &[
@@ -108,19 +113,27 @@ impl AccessibilityMirror {
         )?;
         for (id, model) in &self.models {
             if let Some(node) = self.nodes.get(id) {
-                update_bounds(
-                    &node.element,
-                    model,
-                    self.browser_window.device_pixel_ratio(),
-                    &rect,
-                )?;
+                update_bounds(&node.element, model, scale, &rect)?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn update(&mut self, update: TreeUpdate) -> Result<()> {
-        self.align_to_canvas()?;
+    pub(crate) fn update(
+        &mut self,
+        update: TreeUpdate,
+        backing_size: Option<(u32, u32)>,
+    ) -> Result<()> {
+        let mirror_had_focus = self
+            .browser_window
+            .document()
+            .and_then(|document| document.active_element())
+            .is_some_and(|active| {
+                let active: &web_sys::Node = active.as_ref();
+                let container: &web_sys::Node = self.container.as_ref();
+                container.contains(Some(active))
+            });
+        self.align_to_canvas(backing_size)?;
         self.tree_id = update.tree_id;
         if let Some(tree) = update.tree {
             self.root = Some(tree.root);
@@ -147,6 +160,11 @@ impl AccessibilityMirror {
         }
 
         let canvas_rect = self.canvas.get_bounding_client_rect();
+        let scale = canvas_scale(
+            &canvas_rect,
+            backing_size,
+            self.browser_window.device_pixel_ratio(),
+        );
         for id in &reachable {
             let Some(model) = self.models.get(id).cloned() else {
                 continue;
@@ -168,12 +186,7 @@ impl AccessibilityMirror {
                 .get(id)
                 .context("new mirror node was not retained")?;
             mirror_node.actions.set(actions);
-            update_element(
-                &mirror_node.element,
-                &model,
-                self.browser_window.device_pixel_ratio(),
-                &canvas_rect,
-            )?;
+            update_element(&mirror_node.element, &model, scale, &canvas_rect)?;
             if let Some(selection) = model.text_selection() {
                 self.selections.borrow_mut().insert(*id, *selection);
                 apply_selection(&mirror_node.element, selection);
@@ -183,7 +196,7 @@ impl AccessibilityMirror {
         }
 
         self.sync_parentage()?;
-        if let Some(node) = self.nodes.get(&update.focus) {
+        if mirror_had_focus && let Some(node) = self.nodes.get(&update.focus) {
             let document = self.browser_window.document();
             let already_focused = document
                 .and_then(|document| document.active_element())
@@ -488,7 +501,7 @@ fn action_signature(node: &Node) -> [bool; 5] {
 fn update_element(
     element: &web_sys::HtmlElement,
     node: &Node,
-    dpr: f64,
+    scale: (f64, f64),
     canvas_rect: &web_sys::DomRect,
 ) -> Result<()> {
     let role = aria_role(node.role());
@@ -602,13 +615,38 @@ fn update_element(
         -1
     });
 
-    update_bounds(element, node, dpr, canvas_rect)
+    update_bounds(element, node, scale, canvas_rect)
+}
+
+fn canvas_scale(
+    canvas_rect: &web_sys::DomRect,
+    backing_size: Option<(u32, u32)>,
+    dpr: f64,
+) -> (f64, f64) {
+    let fallback = if dpr.is_finite() && dpr > 0.0 {
+        1.0 / dpr
+    } else {
+        1.0
+    };
+    let (width, height) = backing_size.unwrap_or_default();
+    (
+        if width > 0 {
+            canvas_rect.width() / f64::from(width)
+        } else {
+            fallback
+        },
+        if height > 0 {
+            canvas_rect.height() / f64::from(height)
+        } else {
+            fallback
+        },
+    )
 }
 
 fn update_bounds(
     element: &web_sys::HtmlElement,
     node: &Node,
-    dpr: f64,
+    scale: (f64, f64),
     canvas_rect: &web_sys::DomRect,
 ) -> Result<()> {
     let Some(bounds) = node.bounds() else {
@@ -636,12 +674,12 @@ fn update_bounds(
             ],
         );
     };
-    let relative_left = bounds.x0 / dpr;
-    let relative_top = bounds.y0 / dpr;
+    let relative_left = bounds.x0 * scale.0;
+    let relative_top = bounds.y0 * scale.1;
     let left = canvas_rect.left() + relative_left;
     let top = canvas_rect.top() + relative_top;
-    let node_width = (bounds.x1 - bounds.x0) / dpr;
-    let node_height = (bounds.y1 - bounds.y0) / dpr;
+    let node_width = (bounds.x1 - bounds.x0) * scale.0;
+    let node_height = (bounds.y1 - bounds.y0) * scale.1;
     let offscreen = node_width <= 0.0
         || node_height <= 0.0
         || relative_left + node_width <= 0.0
