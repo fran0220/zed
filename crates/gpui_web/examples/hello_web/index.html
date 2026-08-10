@@ -27,5 +27,54 @@
             }
         </style>
     </head>
-    <body></body>
+    <body>
+        <script>
+            if (new URLSearchParams(location.search).get("smoke") === "1") {
+                const nextFrame = () => new Promise(requestAnimationFrame);
+                const waitFor = async (predicate, timeout = 8000) => {
+                    const deadline = performance.now() + timeout;
+                    while (!predicate()) {
+                        if (performance.now() >= deadline) throw new Error("timed out");
+                        await nextFrame();
+                    }
+                };
+
+                addEventListener("TrunkApplicationStarted", async () => {
+                    try {
+                        await waitFor(() => document.body.dataset.gpuiSmoke === "ready");
+                        await nextFrame();
+                        await nextFrame();
+
+                        const canvas = document.querySelector("canvas");
+                        if (!canvas?.isConnected) throw new Error("GPUI canvas is not connected");
+                        document.body.dataset.gpuiSmokePhase = "click";
+
+                        const bounds = canvas.getBoundingClientRect();
+                        const eventInit = {
+                            bubbles: true,
+                            button: 0,
+                            buttons: 1,
+                            clientX: bounds.left + bounds.width / 2,
+                            clientY: bounds.top + bounds.height / 2,
+                            pointerId: 1,
+                            pointerType: "mouse",
+                        };
+                        canvas.dispatchEvent(new PointerEvent("pointerdown", eventInit));
+                        canvas.dispatchEvent(new PointerEvent("pointerup", { ...eventInit, buttons: 0 }));
+                        await waitFor(() => document.body.dataset.gpuiSmoke === "clicked");
+                        await new Promise((resolve) => setTimeout(resolve, 250));
+                        if (!canvas.isConnected) throw new Error("GPUI canvas was removed after launch");
+
+                        document.body.dataset.gpuiPainted = "true";
+                        document.body.dataset.gpuiRenderer = canvas.getContext("webgl2") ? "webgl2" : "unknown";
+                        document.body.dataset.gpuiIsolated = String(crossOriginIsolated);
+                        document.body.dataset.gpuiSmokeResult = "pass";
+                    } catch (error) {
+                        document.body.dataset.gpuiSmokeError = String(error);
+                        document.body.dataset.gpuiSmokeResult = "fail";
+                    }
+                });
+            }
+        </script>
+    </body>
 </html>

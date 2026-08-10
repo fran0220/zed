@@ -495,22 +495,10 @@ fn check_dependencies() -> NamedJob {
 }
 
 fn check_wasm() -> NamedJob {
-    fn install_nightly_wasm_toolchain() -> Step<Run> {
-        named::bash(
-            "rustup toolchain install nightly --component rust-src --target wasm32-unknown-unknown",
-        )
-    }
-
     fn cargo_check_wasm() -> Step<Run> {
-        named::bash(concat!(
-            "cargo -Zbuild-std=std,panic_abort ",
-            "check --target wasm32-unknown-unknown -p gpui_platform -p cloud_api_client",
-        ))
-        .add_env((
-            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
-            "-C target-feature=+atomics,+bulk-memory,+mutable-globals",
-        ))
-        .add_env(("RUSTC_BOOTSTRAP", "1"))
+        named::bash(
+            "cargo check --target wasm32-unknown-unknown -p gpui_platform -p cloud_api_client",
+        )
     }
 
     named::job(
@@ -520,7 +508,6 @@ fn check_wasm() -> NamedJob {
             .add_step(steps::checkout_repo())
             .add_step(steps::setup_cargo_config(Platform::Linux))
             .add_step(steps::cache_rust_dependencies_namespace())
-            .add_step(install_nightly_wasm_toolchain())
             .add_step(steps::setup_sccache(Platform::Linux))
             .add_step(cargo_check_wasm())
             .add_step(steps::show_sccache_stats(Platform::Linux))

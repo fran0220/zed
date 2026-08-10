@@ -27,10 +27,15 @@ pub fn headless() -> gpui::Application {
 #[cfg(target_family = "wasm")]
 pub use gpui_web::WebBackendPreference;
 
+/// Creates a browser application using the requested graphics backend.
+///
+/// Browser applications are single-threaded by default and build on the repository's stable
+/// toolchain. Enable `web-multithreaded` explicitly to compile the experimental worker-backed
+/// dispatcher; that path currently requires a nightly toolchain and Wasm atomics build flags.
 #[cfg(target_family = "wasm")]
 pub fn application_with_web_backend(backend_preference: WebBackendPreference) -> gpui::Application {
     let platform = Rc::new(gpui_web::WebPlatform::new_with_backend(
-        true,
+        cfg!(feature = "web-multithreaded"),
         backend_preference,
     ));
     let http_client = std::sync::Arc::new(platform.fetch_http_client());
@@ -76,7 +81,9 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     #[cfg(target_family = "wasm")]
     {
         let _ = headless;
-        Rc::new(gpui_web::WebPlatform::new(true))
+        Rc::new(gpui_web::WebPlatform::new(cfg!(
+            feature = "web-multithreaded"
+        )))
     }
 }
 

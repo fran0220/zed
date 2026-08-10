@@ -1,8 +1,14 @@
+use std::cell::RefCell;
+
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, ElementId, SharedString, Task, Window, WindowBounds, WindowOptions, div,
     px, rgb, size,
 };
+
+thread_local! {
+    static APPLICATION: RefCell<Option<gpui::ApplicationHandle>> = const { RefCell::new(None) };
+}
 
 // ---------------------------------------------------------------------------
 // Prime counting (intentionally brute-force so it hammers the CPU)
@@ -88,6 +94,8 @@ struct Run {
 }
 
 struct HelloWeb {
+    browser_smoke: bool,
+    smoke_clicked: bool,
     selected_preset: Preset,
     current_run: Option<Run>,
     history: Vec<SharedString>,
@@ -95,8 +103,17 @@ struct HelloWeb {
 }
 
 impl HelloWeb {
-    fn new(_cx: &mut Context<Self>) -> Self {
+    fn new(browser_smoke: bool, _cx: &mut Context<Self>) -> Self {
+        if browser_smoke
+            && let Some(body) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.body())
+        {
+            body.set_attribute("data-gpui-smoke", "ready").ok();
+        }
         Self {
+            browser_smoke,
+            smoke_clicked: false,
             selected_preset: Preset::TenMillion,
             current_run: None,
             history: Vec::new(),
@@ -194,6 +211,42 @@ const ACCENT_MAUVE: u32 = 0xcba6f7;
 
 impl Render for HelloWeb {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.browser_smoke {
+            return div()
+                .id("browser-smoke-target")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(if self.smoke_clicked {
+                    ACCENT_GREEN
+                } else {
+                    BG_BASE
+                }))
+                .text_color(rgb(if self.smoke_clicked {
+                    BG_BASE
+                } else {
+                    TEXT_PRIMARY
+                }))
+                .text_xl()
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.smoke_clicked = true;
+                    if let Some(body) = web_sys::window()
+                        .and_then(|window| window.document())
+                        .and_then(|document| document.body())
+                    {
+                        body.set_attribute("data-gpui-smoke", "clicked").ok();
+                    }
+                    cx.notify();
+                }))
+                .child(if self.smoke_clicked {
+                    "GPUI browser smoke clicked"
+                } else {
+                    "GPUI browser smoke ready"
+                })
+                .into_any_element();
+        }
+
         let is_running = self.current_run.as_ref().is_some_and(|r| r.total.is_none());
 
         // -- Preset buttons --
@@ -398,6 +451,7 @@ impl Render for HelloWeb {
                         .child(history_section),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -426,18 +480,32 @@ fn requested_backend() -> gpui_platform::WebBackendPreference {
     }
 }
 
+fn browser_smoke_requested() -> bool {
+    web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .unwrap_or_default()
+        .trim_start_matches('?')
+        .split('&')
+        .any(|parameter| parameter == "smoke=1")
+}
+
 fn main() {
     gpui_platform::web_init();
-    gpui_platform::application_with_web_backend(requested_backend()).run(|cx: &mut App| {
+    let browser_smoke = browser_smoke_requested();
+    let application = gpui_platform::application_with_web_backend(requested_backend());
+    let handle = application.run_embedded(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(640.), px(560.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(HelloWeb::new),
+            move |_, cx| cx.new(|cx| HelloWeb::new(browser_smoke, cx)),
         )
         .expect("failed to open window");
         cx.activate(true);
     });
+    // The browser owns the event loop. Keep GPUI alive until this Wasm instance is
+    // destroyed during document unload.
+    APPLICATION.with(|application| application.replace(Some(handle)));
 }
