@@ -1,3 +1,4 @@
+use crate::accessibility::AccessibilityMirror;
 use crate::display::WebDisplay;
 use crate::events::{ClickState, EventListenerHandle, WebEventListeners, is_mac_platform};
 use crate::platform::WebWindowLifecycle;
@@ -56,9 +57,11 @@ pub(crate) struct WebWindowInner {
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
+    accessibility: RefCell<Option<AccessibilityMirror>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     raf_id: Cell<Option<i32>>,
+    raf_active: Cell<bool>,
 }
 
 pub struct WebWindow {
@@ -190,9 +193,11 @@ impl WebWindow {
             last_physical_size: Cell::new((0, 0)),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
+            accessibility: RefCell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             raf_id: Cell::new(None),
+            raf_active: Cell::new(true),
         });
 
         let raf_closure = inner.create_raf_closure();
@@ -320,6 +325,11 @@ impl WebWindow {
                 |callbacks| &mut callbacks.resize,
                 |callback| callback(new_size, dpr_f32),
             );
+            if let Some(mirror) = inner.accessibility.borrow().as_ref() {
+                if let Err(error) = mirror.align_to_canvas() {
+                    log::error!("Failed to align web accessibility mirror after resize: {error:#}");
+                }
+            }
         })
     }
 }
@@ -349,6 +359,9 @@ impl WebWindowInner {
 
         let this = Rc::clone(self);
         let closure = Closure::new(move || {
+            if !this.raf_active.get() {
+                return;
+            }
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
@@ -360,7 +373,9 @@ impl WebWindowInner {
             );
 
             // Re-schedule for the next frame
-            if let Some(ref func) = *raf_handle_inner.borrow() {
+            if this.raf_active.get()
+                && let Some(ref func) = *raf_handle_inner.borrow()
+            {
                 this.raf_id
                     .set(this.browser_window.request_animation_frame(func).ok());
             }
@@ -503,6 +518,8 @@ impl WebWindowInner {
 
 impl Drop for WebWindow {
     fn drop(&mut self) {
+        self.inner.accessibility.borrow_mut().take();
+        self.inner.raf_active.set(false);
         // Cancel the pending requestAnimationFrame callback before
         // `_raf_closure` is freed, and disconnect the resize observer before
         // `_resize_observer_closure` is freed; a late invocation of either
@@ -819,4 +836,33 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_client_inset(&self, _inset: Pixels) {}
+
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        match AccessibilityMirror::new(
+            self.inner.browser_window.clone(),
+            self.inner.canvas.clone(),
+            callbacks,
+        ) {
+            Ok(mirror) => {
+                self.inner.accessibility.borrow_mut().replace(mirror);
+            }
+            Err(error) => log::error!("Failed to initialize web accessibility mirror: {error:#}"),
+        }
+    }
+
+    fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
+        if let Some(mirror) = self.inner.accessibility.borrow_mut().as_mut() {
+            if let Err(error) = mirror.update(tree_update) {
+                log::error!("Failed to update web accessibility mirror: {error:#}");
+            }
+        }
+    }
+
+    fn a11y_update_window_bounds(&self) {
+        if let Some(mirror) = self.inner.accessibility.borrow().as_ref() {
+            if let Err(error) = mirror.align_to_canvas() {
+                log::error!("Failed to align web accessibility mirror: {error:#}");
+            }
+        }
+    }
 }

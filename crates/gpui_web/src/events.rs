@@ -161,6 +161,64 @@ impl WebWindowInner {
         EventListenerHandle::add(self.input_element.as_ref(), event_name, handler)
     }
 
+    fn listen_window(
+        self: &Rc<Self>,
+        event_name: &'static str,
+        handler: impl FnMut(JsValue) + 'static,
+    ) -> EventListenerHandle {
+        EventListenerHandle::add(self.browser_window.as_ref(), event_name, handler)
+    }
+
+    fn event_is_gpui_owned(&self, event: &JsValue) -> bool {
+        let Some(target) = event
+            .dyn_ref::<web_sys::Event>()
+            .and_then(web_sys::Event::target)
+        else {
+            return false;
+        };
+        let Some(target_node) = target.dyn_ref::<web_sys::Node>() else {
+            return false;
+        };
+        let input_node: &web_sys::Node = self.input_element.as_ref();
+        let canvas_node: &web_sys::Node = self.canvas.as_ref();
+        if target_node.is_same_node(Some(input_node)) || target_node.is_same_node(Some(canvas_node))
+        {
+            return true;
+        }
+        target
+            .dyn_ref::<web_sys::Element>()
+            .and_then(|element| element.closest("[data-gpui-accessibility]").ok().flatten())
+            .is_some()
+    }
+
+    fn event_targets_hidden_input(&self, event: &JsValue) -> bool {
+        let Some(target) = event
+            .dyn_ref::<web_sys::Event>()
+            .and_then(web_sys::Event::target)
+        else {
+            return false;
+        };
+        let Some(target_node) = target.dyn_ref::<web_sys::Node>() else {
+            return false;
+        };
+        let input_node: &web_sys::Node = self.input_element.as_ref();
+        target_node.is_same_node(Some(input_node))
+    }
+
+    fn event_targets_accessibility_button(&self, event: &JsValue) -> bool {
+        event
+            .dyn_ref::<web_sys::Event>()
+            .and_then(web_sys::Event::target)
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|element| {
+                element
+                    .closest("button[data-accesskit-node]")
+                    .ok()
+                    .flatten()
+            })
+            .is_some()
+    }
+
     fn listen_non_passive(
         self: &Rc<Self>,
         event_name: &'static str,
@@ -365,7 +423,11 @@ impl WebWindowInner {
 
     fn register_key_down(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen_input("keydown", move |event: JsValue| {
+        self.listen_window("keydown", move |event: JsValue| {
+            if !this.event_is_gpui_owned(&event) {
+                return;
+            }
+            let targets_hidden_input = this.event_targets_hidden_input(&event);
             let event: web_sys::KeyboardEvent = event.unchecked_into();
 
             let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
@@ -384,6 +446,10 @@ impl WebWindowInner {
                 return;
             }
 
+            let suppress_native_button_activation = !modifiers.modified()
+                && matches!(key.as_str(), "enter" | "space")
+                && this.event_targets_accessibility_button(event.as_ref());
+
             let is_held = event.repeat();
             let key_char = compute_key_char(&event, &key, &modifiers);
 
@@ -400,35 +466,48 @@ impl WebWindowInner {
             }));
 
             if let Some(result) = result {
-                if !result.propagate {
+                if !result.propagate || result.default_prevented {
                     event.prevent_default();
                     return;
                 }
             }
 
-            if this.is_composing.get() || event.is_composing() {
+            if suppress_native_button_activation {
                 event.prevent_default();
+            }
+
+            if this.is_composing.get() || event.is_composing() {
+                if targets_hidden_input {
+                    event.prevent_default();
+                }
                 return;
             }
 
             if keystroke_inserts_text(&modifiers, this.is_mac)
                 && let Some(text) = key_char
             {
-                this.with_input_handler(|handler| {
-                    handler.replace_text_in_range(None, &text);
-                });
+                let handled = this
+                    .with_input_handler(|handler| {
+                        handler.replace_text_in_range(None, &text);
+                    })
+                    .is_some();
                 // The character went into the input handler; suppress browser
                 // side-effects for the same keystroke (space scrolling the
                 // page, quick-find, etc.). Everything not handled above falls
                 // through so browser shortcuts keep their defaults.
-                event.prevent_default();
+                if handled {
+                    event.prevent_default();
+                }
             }
         })
     }
 
     fn register_key_up(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen_input("keyup", move |event: JsValue| {
+        self.listen_window("keyup", move |event: JsValue| {
+            if !this.event_is_gpui_owned(&event) {
+                return;
+            }
             let event: web_sys::KeyboardEvent = event.unchecked_into();
 
             let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
@@ -457,7 +536,7 @@ impl WebWindowInner {
 
             let result = this.dispatch_input(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
             if let Some(result) = result {
-                if !result.propagate {
+                if !result.propagate || result.default_prevented {
                     event.prevent_default();
                 }
             }
@@ -471,7 +550,10 @@ impl WebWindowInner {
     /// any browser-initiated paste (keyboard, menu bar, context menu).
     fn register_paste(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen_input("paste", move |event: JsValue| {
+        self.listen_window("paste", move |event: JsValue| {
+            if !this.event_is_gpui_owned(&event) {
+                return;
+            }
             let event: web_sys::ClipboardEvent = event.unchecked_into();
             let Some(clipboard_data) = event.clipboard_data() else {
                 return;
@@ -483,10 +565,14 @@ impl WebWindowInner {
                 return;
             }
 
-            event.prevent_default();
-            this.with_input_handler(|handler| {
-                handler.replace_text_in_range(None, &text);
-            });
+            if this
+                .with_input_handler(|handler| {
+                    handler.replace_text_in_range(None, &text);
+                })
+                .is_some()
+            {
+                event.prevent_default();
+            }
         })
     }
 
@@ -525,30 +611,57 @@ impl WebWindowInner {
 
     fn register_focus(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen_input("focus", move |_event: JsValue| {
-            {
-                let mut state = this.state.borrow_mut();
-                state.is_active = true;
-            }
-            this.with_callback(
-                |callbacks| &mut callbacks.active_status_change,
-                |callback| callback(true),
-            );
-        })
+        EventListenerHandle::add(
+            self.browser_window.as_ref(),
+            "focus",
+            move |_event: JsValue| {
+                this.schedule_active_status_sync();
+            },
+        )
     }
 
     fn register_blur(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen_input("blur", move |_event: JsValue| {
-            {
+        EventListenerHandle::add(
+            self.browser_window.as_ref(),
+            "blur",
+            move |_event: JsValue| {
+                this.schedule_active_status_sync();
+            },
+        )
+    }
+
+    fn schedule_active_status_sync(self: &Rc<Self>) {
+        let this = Rc::clone(self);
+        let callback = Closure::once_into_js(move || {
+            let Some(document) = this.browser_window.document() else {
+                return;
+            };
+            let is_active = match document.has_focus() {
+                Ok(is_active) => is_active,
+                Err(error) => {
+                    log::error!("Failed to determine browser focus: {error:?}");
+                    return;
+                }
+            };
+            let changed = {
                 let mut state = this.state.borrow_mut();
-                state.is_active = false;
+                if state.is_active == is_active {
+                    false
+                } else {
+                    state.is_active = is_active;
+                    true
+                }
+            };
+            if changed {
+                this.with_callback(
+                    |callbacks| &mut callbacks.active_status_change,
+                    |callback| callback(is_active),
+                );
             }
-            this.with_callback(
-                |callbacks| &mut callbacks.active_status_change,
-                |callback| callback(false),
-            );
-        })
+        });
+        self.browser_window
+            .queue_microtask(callback.unchecked_ref::<js_sys::Function>());
     }
 
     fn register_pointer_enter(self: &Rc<Self>) -> EventListenerHandle {

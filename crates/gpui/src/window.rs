@@ -64,9 +64,7 @@ mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
 
-use self::a11y::A11y;
-#[cfg(not(target_family = "wasm"))]
-use self::a11y::ROOT_NODE_ID;
+use self::a11y::{A11y, ROOT_NODE_ID};
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
@@ -1494,8 +1492,9 @@ impl Window {
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        #[cfg(target_family = "wasm")]
+        let mut web_a11y_action_receiver = None;
 
-        #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
             if let Some(title) = &initial_window_title {
@@ -1507,7 +1506,9 @@ impl Window {
                 tree_id: accesskit::TreeId::ROOT,
                 focus: ROOT_NODE_ID,
             };
+            #[cfg(not(target_family = "wasm"))]
             let (activation_sender, activation_receiver) = async_channel::unbounded::<()>();
+            #[cfg(not(target_family = "wasm"))]
             let (deactivation_sender, deactivation_receiver) = async_channel::unbounded::<()>();
             let (action_sender, action_receiver) =
                 async_channel::unbounded::<accesskit::ActionRequest>();
@@ -1518,18 +1519,23 @@ impl Window {
                     Box::new(move || {
                         log::info!("Accessibility activated");
                         active_flag.store(true, SeqCst);
+                        #[cfg(not(target_family = "wasm"))]
                         activation_sender.send_blocking(()).log_err();
                         Some(initial_tree.clone())
                     })
                 },
                 action: Box::new(move |request| {
+                    #[cfg(not(target_family = "wasm"))]
                     action_sender.send_blocking(request).log_err();
+                    #[cfg(target_family = "wasm")]
+                    action_sender.try_send(request).log_err();
                 }),
                 deactivation: {
                     let active_flag = a11y_active_flag.clone();
                     Box::new(move || {
                         log::info!("Accessibility deactivated");
                         active_flag.store(false, SeqCst);
+                        #[cfg(not(target_family = "wasm"))]
                         deactivation_sender.send_blocking(()).log_err();
                     })
                 },
@@ -1540,40 +1546,48 @@ impl Window {
             // default empty `TreeUpdate`.
             //
             // So we force a new frame, which will then send a correct `TreeUpdate`.
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while activation_receiver.recv().await.is_ok() {
-                        handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .log_err();
-                    }
-                })
-                .detach();
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let mut async_cx = cx.to_async();
+                cx.foreground_executor()
+                    .spawn(async move {
+                        while activation_receiver.recv().await.is_ok() {
+                            handle
+                                .update(&mut async_cx, |_, window, _| window.refresh())
+                                .log_err();
+                        }
+                    })
+                    .detach();
 
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while deactivation_receiver.recv().await.is_ok() {
-                        handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .log_err();
-                    }
-                })
-                .detach();
+                let mut async_cx = cx.to_async();
+                cx.foreground_executor()
+                    .spawn(async move {
+                        while deactivation_receiver.recv().await.is_ok() {
+                            handle
+                                .update(&mut async_cx, |_, window, _| window.refresh())
+                                .log_err();
+                        }
+                    })
+                    .detach();
 
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while let Ok(request) = action_receiver.recv().await {
-                        handle
-                            .update(&mut async_cx, |_, window, cx| {
-                                window.handle_a11y_action(request, cx);
-                            })
-                            .log_err();
-                    }
-                })
-                .detach();
+                let mut async_cx = cx.to_async();
+                cx.foreground_executor()
+                    .spawn(async move {
+                        while let Ok(request) = action_receiver.recv().await {
+                            handle
+                                .update(&mut async_cx, |_, window, cx| {
+                                    window.handle_a11y_action(request, cx);
+                                })
+                                .log_err();
+                        }
+                    })
+                    .detach();
+            }
+
+            #[cfg(target_family = "wasm")]
+            {
+                web_a11y_action_receiver = Some(action_receiver);
+            }
         }
 
         platform_window.on_close(Box::new({
@@ -1614,6 +1628,29 @@ impl Window {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
                     return;
+                }
+                #[cfg(target_family = "wasm")]
+                if let Some(receiver) = &web_a11y_action_receiver {
+                    let removed = match handle.update(&mut cx, |_, window, cx| {
+                        if !window.removed {
+                            while let Ok(request) = receiver.try_recv() {
+                                window.handle_a11y_action(request, cx);
+                                if window.removed {
+                                    break;
+                                }
+                            }
+                        }
+                        window.removed
+                    }) {
+                        Ok(removed) => removed,
+                        Err(error) => {
+                            log::error!("Failed to process web accessibility actions: {error:#}");
+                            return;
+                        }
+                    };
+                    if removed {
+                        return;
+                    }
                 }
                 // Take the deferred flag first: `||` short-circuits, and leaving
                 // the flag set when this request already forces a render would
@@ -6297,7 +6334,6 @@ impl Window {
             .push((action, Box::new(listener)));
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
