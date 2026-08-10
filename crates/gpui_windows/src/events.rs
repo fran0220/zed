@@ -31,6 +31,35 @@ pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+fn a11y_window_focus_state_for_message(message: u32) -> Option<bool> {
+    match message {
+        WM_SETFOCUS | WM_EXITMENULOOP | WM_EXITSIZEMOVE => Some(true),
+        WM_KILLFOCUS | WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod a11y_focus_tests {
+    use super::a11y_window_focus_state_for_message;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_ACTIVATE, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
+        WM_KILLFOCUS, WM_SETFOCUS,
+    };
+
+    #[test]
+    fn keyboard_focus_and_modal_loop_messages_drive_accesskit_host_focus() {
+        for message in [WM_SETFOCUS, WM_EXITMENULOOP, WM_EXITSIZEMOVE] {
+            assert_eq!(a11y_window_focus_state_for_message(message), Some(true));
+        }
+        for message in [WM_KILLFOCUS, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE] {
+            assert_eq!(a11y_window_focus_state_for_message(message), Some(false));
+        }
+
+        assert_eq!(a11y_window_focus_state_for_message(WM_ACTIVATE), None);
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -78,6 +107,17 @@ impl Drop for DrawWindowGuard<'_> {
 }
 
 impl WindowsWindowInner {
+    fn update_a11y_window_focus_state(&self, is_focused: bool) {
+        let events = {
+            let mut a11y = self.state.a11y.borrow_mut();
+            a11y.as_mut()
+                .and_then(|a11y| a11y.adapter.update_window_focus_state(is_focused))
+        };
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
+
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
         handle: HWND,
@@ -85,6 +125,10 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if let Some(is_focused) = a11y_window_focus_state_for_message(msg) {
+            self.update_a11y_window_focus_state(is_focused);
+        }
+
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -109,7 +153,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -378,7 +422,7 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -389,6 +433,41 @@ impl WindowsWindowInner {
                 .callbacks
                 .hovered_status_change
                 .set(Some(callback));
+        }
+
+        let mut cursor_position = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor_position) }
+            .context("retrieve cursor position for mouse exit")
+            .log_err()
+            .is_none()
+        {
+            return Some(0);
+        }
+
+        let pointer_window = unsafe { WindowFromPoint(cursor_position) };
+        if pointer_window == handle || unsafe { IsChild(handle, pointer_window).as_bool() } {
+            return Some(0);
+        }
+
+        if unsafe { ScreenToClient(handle, &mut cursor_position).ok() }
+            .context("convert mouse exit position to client coordinates")
+            .log_err()
+            .is_none()
+        {
+            return Some(0);
+        }
+
+        if let Some(mut callback) = self.state.callbacks.input.take() {
+            callback(PlatformInput::MouseExited(MouseExitEvent {
+                position: logical_point(
+                    cursor_position.x as f32,
+                    cursor_position.y as f32,
+                    self.state.scale_factor.get(),
+                ),
+                pressed_button: current_pressed_mouse_button(),
+                modifiers: current_modifiers(),
+            }));
+            self.state.callbacks.input.set(Some(callback));
         }
 
         Some(0)
@@ -781,16 +860,6 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
-
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
 
         let this = self.clone();
 
@@ -1697,6 +1766,22 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
 #[inline]
 fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
+}
+
+fn current_pressed_mouse_button() -> Option<MouseButton> {
+    if is_virtual_key_pressed(VK_LBUTTON) {
+        Some(MouseButton::Left)
+    } else if is_virtual_key_pressed(VK_RBUTTON) {
+        Some(MouseButton::Right)
+    } else if is_virtual_key_pressed(VK_MBUTTON) {
+        Some(MouseButton::Middle)
+    } else if is_virtual_key_pressed(VK_XBUTTON1) {
+        Some(MouseButton::Navigate(NavigationDirection::Back))
+    } else if is_virtual_key_pressed(VK_XBUTTON2) {
+        Some(MouseButton::Navigate(NavigationDirection::Forward))
+    } else {
+        None
+    }
 }
 
 #[inline]

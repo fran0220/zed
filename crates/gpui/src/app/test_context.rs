@@ -527,6 +527,27 @@ impl TestAppContext {
         .unwrap();
     }
 
+    /// Activates the test window's platform accessibility adapter.
+    pub fn activate_accessibility(&mut self, window: AnyWindowHandle) {
+        self.test_window(window).simulate_a11y_activation();
+        self.run_until_parked();
+    }
+
+    /// Delivers an AccessKit action to the same listener path used by a
+    /// platform adapter.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn dispatch_accessibility_action(
+        &mut self,
+        window: AnyWindowHandle,
+        request: accesskit::ActionRequest,
+    ) {
+        self.update_window(window, |_, window, cx| {
+            window.handle_a11y_action(request, cx)
+        })
+        .unwrap();
+        self.run_until_parked();
+    }
+
     /// Returns the `TestWindow` backing the given handle.
     pub(crate) fn test_window(&self, window: AnyWindowHandle) -> TestWindow {
         self.app

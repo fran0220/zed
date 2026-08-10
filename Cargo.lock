@@ -8031,7 +8031,9 @@ dependencies = [
  "gpui_linux",
  "gpui_macos",
  "gpui_web",
+ "gpui_wgpu",
  "gpui_windows",
+ "log",
 ]
 
 [[package]]
@@ -8093,9 +8095,11 @@ dependencies = [
  "collections",
  "cosmic-text",
  "criterion",
+ "env_logger 0.11.8",
  "etagere",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "log",

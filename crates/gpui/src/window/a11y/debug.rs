@@ -257,6 +257,53 @@ fn node_to_json(
     if let Some(v) = node.role_description() {
         aria.insert("role_description".into(), json!(v));
     }
+    let lengths = node.character_lengths();
+    if !lengths.is_empty() {
+        aria.insert("character_lengths".into(), json!(lengths));
+    }
+    if let Some(direction) = node.text_direction() {
+        aria.insert("text_direction".into(), json!(format!("{direction:?}")));
+    }
+    if let Some(previous) = node.previous_on_line() {
+        aria.insert(
+            "previous_on_line".into(),
+            json!(
+                ephemeral
+                    .get(&previous)
+                    .cloned()
+                    .unwrap_or_else(|| previous.0.to_string())
+            ),
+        );
+    }
+    if let Some(next) = node.next_on_line() {
+        aria.insert(
+            "next_on_line".into(),
+            json!(
+                ephemeral
+                    .get(&next)
+                    .cloned()
+                    .unwrap_or_else(|| next.0.to_string())
+            ),
+        );
+    }
+    if let Some(selection) = node.text_selection() {
+        let position = |position: accesskit::TextPosition| {
+            json!({
+                "node": ephemeral
+                    .get(&position.node)
+                    .cloned()
+                    .unwrap_or_else(|| position.node.0.to_string()),
+                "character_index": position.character_index,
+            })
+        };
+        aria.insert(
+            "text_selection".into(),
+            json!({
+                "anchor": position(selection.anchor),
+                "focus": position(selection.focus),
+            }),
+        );
+    }
 
     // Boolean / enum states.
     if let Some(v) = node.is_selected() {
@@ -270,6 +317,30 @@ fn node_to_json(
     }
     if let Some(v) = node.orientation() {
         aria.insert("orientation".into(), json!(format!("{v:?}")));
+    }
+    if node.is_disabled() {
+        aria.insert("disabled".into(), json!(true));
+    }
+    if node.is_read_only() {
+        aria.insert("read_only".into(), json!(true));
+    }
+    if node.is_modal() {
+        aria.insert("modal".into(), json!(true));
+    }
+    if let Some(v) = node.invalid() {
+        aria.insert("invalid".into(), json!(format!("{v:?}")));
+    }
+    if node.is_required() {
+        aria.insert("required".into(), json!(true));
+    }
+    if node.is_busy() {
+        aria.insert("busy".into(), json!(true));
+    }
+    if let Some(v) = node.live() {
+        aria.insert("live".into(), json!(format!("{v:?}")));
+    }
+    if node.is_live_atomic() {
+        aria.insert("live_atomic".into(), json!(true));
     }
 
     // Numeric properties.

@@ -135,6 +135,33 @@ impl Interactivity {
             }));
     }
 
+    /// Bind the given callback to the mouse down event for the given mouse button, and capture
+    /// the pointer for this element until the next mouse up event.
+    ///
+    /// While captured, mouse move and mouse up listeners on this element continue to receive
+    /// events when the pointer is outside its bounds. The pointer is captured before `listener`
+    /// runs and [`Window`] releases it automatically after dispatching the mouse up event.
+    /// Give the element an id to preserve capture when the gesture redraws the window.
+    ///
+    /// The imperative API equivalent of
+    /// [`InteractiveElement::on_mouse_down_with_pointer_capture`].
+    pub fn on_mouse_down_with_pointer_capture(
+        &mut self,
+        button: MouseButton,
+        listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_down_listeners
+            .push(Box::new(move |event, phase, hitbox, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == button
+                    && hitbox.is_hovered(window)
+                {
+                    window.capture_pointer(hitbox.id);
+                    (listener)(event, window, cx)
+                }
+            }));
+    }
+
     /// Bind the given callback to the mouse down event for any button, during the capture phase.
     /// The imperative API equivalent of [`InteractiveElement::capture_any_mouse_down`].
     ///
@@ -837,6 +864,25 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Bind the given callback to the mouse down event for the given mouse button, and capture
+    /// the pointer for this element until the next mouse up event.
+    ///
+    /// While captured, mouse move and mouse up listeners on this element continue to receive
+    /// events when the pointer is outside its bounds. The pointer is captured before `listener`
+    /// runs and [`Window`] releases it automatically after dispatching the mouse up event.
+    /// Give the element an id to preserve capture when the gesture redraws the window.
+    ///
+    /// The fluent API equivalent of [`Interactivity::on_mouse_down_with_pointer_capture`].
+    fn on_mouse_down_with_pointer_capture(
+        mut self,
+        button: MouseButton,
+        listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity()
+            .on_mouse_down_with_pointer_capture(button, listener);
+        self
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     /// Set a key that can be used to look up this element's bounds
     /// in the [`crate::VisualTestContext::debug_bounds`] map
@@ -1326,6 +1372,54 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
         self.interactivity().aria.expanded = Some(expanded);
+        self
+    }
+
+    /// Set whether this element is unavailable for interaction.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
+    /// Set whether this element exposes text that cannot be edited.
+    fn aria_read_only(mut self, read_only: bool) -> Self {
+        self.interactivity().aria.read_only = read_only;
+        self
+    }
+
+    /// Set whether this element is a modal surface.
+    fn aria_modal(mut self, modal: bool) -> Self {
+        self.interactivity().aria.modal = modal;
+        self
+    }
+
+    /// Set whether this element's value is invalid.
+    fn aria_invalid(mut self, invalid: bool) -> Self {
+        self.interactivity().aria.invalid = invalid;
+        self
+    }
+
+    /// Set whether this element requires a value.
+    fn aria_required(mut self, required: bool) -> Self {
+        self.interactivity().aria.required = required;
+        self
+    }
+
+    /// Set whether this element is currently being updated.
+    fn aria_busy(mut self, busy: bool) -> Self {
+        self.interactivity().aria.busy = busy;
+        self
+    }
+
+    /// Set how updates to this element should be announced.
+    fn aria_live(mut self, politeness: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(politeness);
+        self
+    }
+
+    /// Set whether a live-region update should announce the whole region.
+    fn aria_live_atomic(mut self, atomic: bool) -> Self {
+        self.interactivity().aria.live_atomic = atomic;
         self
     }
 
@@ -1987,6 +2081,14 @@ pub(crate) struct AriaProperties {
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
+    pub(crate) disabled: bool,
+    pub(crate) read_only: bool,
+    pub(crate) modal: bool,
+    pub(crate) invalid: bool,
+    pub(crate) required: bool,
+    pub(crate) busy: bool,
+    pub(crate) live: Option<accesskit::Live>,
+    pub(crate) live_atomic: bool,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
@@ -2262,6 +2364,9 @@ impl Interactivity {
                             } else {
                                 None
                             };
+                            if let (Some(global_id), Some(hitbox)) = (global_id, hitbox.as_ref()) {
+                                window.register_pointer_capture_hitbox(global_id, hitbox.id);
+                            }
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
@@ -3379,6 +3484,30 @@ impl Interactivity {
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
         }
+        if self.aria.disabled {
+            node.set_disabled();
+        }
+        if self.aria.read_only {
+            node.set_read_only();
+        }
+        if self.aria.modal {
+            node.set_modal();
+        }
+        if self.aria.invalid {
+            node.set_invalid(accesskit::Invalid::True);
+        }
+        if self.aria.required {
+            node.set_required();
+        }
+        if self.aria.busy {
+            node.set_busy();
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
+        if self.aria.live_atomic {
+            node.set_live_atomic();
+        }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
         }
@@ -3570,6 +3699,15 @@ pub(crate) fn register_tooltip_mouse_handlers(
                 window,
                 cx,
             )
+        }
+    });
+
+    window.on_mouse_event({
+        let active_tooltip = active_tooltip.clone();
+        move |_: &MouseExitEvent, phase, window, _cx| {
+            if phase == DispatchPhase::Capture {
+                clear_active_tooltip(&active_tooltip, window);
+            }
         }
     });
 
@@ -4212,10 +4350,92 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, MouseMoveEvent,
-        TestAppContext, canvas, util::FluentBuilder as _,
+        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, Modifiers,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, canvas,
+        util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
+
+    struct PointerCaptureTestView {
+        moves: Rc<Cell<usize>>,
+        ups: Rc<Cell<usize>>,
+    }
+
+    impl Render for PointerCaptureTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let moves = self.moves.clone();
+            let ups = self.ups.clone();
+            div().size_full().child(
+                div()
+                    .id("pointer-capture-target")
+                    .size(px(50.))
+                    .on_mouse_down_with_pointer_capture(MouseButton::Left, |_, _, _| {})
+                    .on_mouse_move(move |_, _, _| moves.set(moves.get() + 1))
+                    .on_mouse_up(MouseButton::Left, move |_, _, _| ups.set(ups.get() + 1)),
+            )
+        }
+    }
+
+    #[test]
+    fn pointer_capture_survives_a_redraw_and_delivers_events_outside_the_element() {
+        let mut cx = TestAppContext::single();
+        let moves = Rc::new(Cell::new(0));
+        let ups = Rc::new(Cell::new(0));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let moves = moves.clone();
+                let ups = ups.clone();
+                move |_, _| PointerCaptureTestView { moves, ups }
+            })
+            .into();
+
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(25.), px(25.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let before_redraw = window.captured_hitbox().expect("captured");
+            window.draw(cx).clear(cx);
+            let after_redraw = window.captured_hitbox().expect("still captured");
+            assert_ne!(
+                before_redraw, after_redraw,
+                "the next frame has a new hitbox"
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(75.), px(75.)),
+                    modifiers: Modifiers::none(),
+                    pressed_button: Some(MouseButton::Left),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(75.), px(75.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(window.captured_hitbox().is_none());
+        })
+        .unwrap();
+
+        assert_eq!(moves.get(), 1);
+        assert_eq!(ups.get(), 1);
+    }
 
     struct GroupHoverTestView {
         render_count: Rc<Cell<usize>>,
@@ -4622,6 +4842,73 @@ mod tests {
         assert!(active_tooltip.borrow().is_none());
     }
 
+    #[test]
+    fn tooltip_hides_after_mouse_exits_window() {
+        let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
+
+        let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+        let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+
+        test_app
+            .dispatcher
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.run_until_parked();
+
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::Visible { .. })
+        ));
+
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseExitEvent {
+                        position: point(px(-1.), px(-1.)),
+                        modifiers: Default::default(),
+                        pressed_button: None,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+
+        assert!(active_tooltip.borrow().is_none());
+    }
+
+    #[test]
+    fn tooltip_does_not_show_after_mouse_exits_window() {
+        let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
+
+        let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+        let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::WaitingForShow { .. })
+        ));
+
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseExitEvent {
+                        position: point(px(-1.), px(-1.)),
+                        modifiers: Default::default(),
+                        pressed_button: None,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+
+        test_app
+            .dispatcher
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.run_until_parked();
+
+        assert!(active_tooltip.borrow().is_none());
+    }
+
     struct MouseDownOutOwner {
         mouse_down_out_count: Rc<RefCell<usize>>,
     }
@@ -4713,6 +5000,14 @@ mod tests {
         interactivity.aria.min_numeric_value = Some(6.0);
         interactivity.aria.max_numeric_value = Some(72.0);
         interactivity.aria.numeric_value_step = Some(1.0);
+        interactivity.aria.disabled = true;
+        interactivity.aria.read_only = true;
+        interactivity.aria.modal = true;
+        interactivity.aria.invalid = true;
+        interactivity.aria.required = true;
+        interactivity.aria.busy = true;
+        interactivity.aria.live = Some(accesskit::Live::Polite);
+        interactivity.aria.live_atomic = true;
 
         let mut node = accesskit::Node::new(accesskit::Role::SpinButton);
         interactivity.write_a11y_info(&mut node);
@@ -4724,6 +5019,14 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+        assert!(node.is_disabled());
+        assert!(node.is_read_only());
+        assert!(node.is_modal());
+        assert_eq!(node.invalid(), Some(accesskit::Invalid::True));
+        assert!(node.is_required());
+        assert!(node.is_busy());
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+        assert!(node.is_live_atomic());
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
@@ -4746,6 +5049,13 @@ mod tests {
                         .w(px(50.))
                         .h(px(50.))
                         .track_focus(&self.focus_a)
+                        .role(crate::Role::Button)
+                        .child(
+                            div()
+                                .id("a-child")
+                                .track_focus(&self.focus_a)
+                                .role(crate::Role::Label),
+                        )
                         .on_click(move |_, _, _| clicks_a.borrow_mut().push("a")),
                 )
                 .child(
@@ -4754,7 +5064,16 @@ mod tests {
                         .w(px(50.))
                         .h(px(50.))
                         .track_focus(&self.focus_b)
+                        .role(crate::Role::Button)
                         .on_click(move |_, _, _| clicks_b.borrow_mut().push("b")),
+                )
+                .child(
+                    div()
+                        .id("generated")
+                        .w(px(50.))
+                        .h(px(50.))
+                        .tab_index(0)
+                        .role(crate::Role::Button),
                 )
         }
     }
@@ -4790,6 +5109,124 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn accessibility_focus_action_focuses_owning_handle() {
+        let (mut cx, window, _clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+        cx.activate_accessibility(window);
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let target = cx
+            .update_window(window, |_, window, _| {
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("accessibility adapter is active"),
+                )
+                .expect("valid accessibility debug tree");
+                let node = tree["nodes"]
+                    .as_object()
+                    .and_then(|nodes| {
+                        nodes
+                            .values()
+                            .find(|node| node["element_id"] == "Name(\"a\")")
+                    })
+                    .expect("focusable role-bearing node");
+                accesskit::NodeId(
+                    node["accesskit_id"]
+                        .as_str()
+                        .expect("node id")
+                        .parse()
+                        .expect("numeric node id"),
+                )
+            })
+            .unwrap();
+        cx.dispatch_accessibility_action(
+            window,
+            accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        );
+
+        cx.update_window(window, |_, window, _| {
+            assert!(focus_a.is_focused(window));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.update_window(window, |_, window, _| {
+            let tree: serde_json::Value = serde_json::from_str(
+                &window
+                    .debug_a11y_tree_json()
+                    .expect("accessibility adapter is active"),
+            )
+            .expect("valid accessibility debug tree");
+            let focused = tree["gpui_focus"].as_str().expect("focused debug id");
+            assert_eq!(tree["nodes"][focused]["element_id"], "Name(\"a-child\")");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn accessibility_focus_action_focuses_generated_tab_handle() {
+        let (mut cx, window, _clicks, _focus_a, _focus_b) = setup_keyboard_activation_test();
+        cx.activate_accessibility(window);
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let (target, expected_debug_focus) = cx
+            .update_window(window, |_, window, _| {
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("accessibility adapter is active"),
+                )
+                .expect("valid accessibility debug tree");
+                let (debug_id, node) = tree["nodes"]
+                    .as_object()
+                    .and_then(|nodes| {
+                        nodes
+                            .iter()
+                            .find(|(_, node)| node["element_id"] == "Name(\"generated\")")
+                    })
+                    .expect("generated focusable role-bearing node");
+                (
+                    accesskit::NodeId(
+                        node["accesskit_id"]
+                            .as_str()
+                            .expect("node id")
+                            .parse()
+                            .expect("numeric node id"),
+                    ),
+                    debug_id.clone(),
+                )
+            })
+            .unwrap();
+        cx.dispatch_accessibility_action(
+            window,
+            accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            },
+        );
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        cx.update_window(window, |_, window, _| {
+            let tree: serde_json::Value = serde_json::from_str(
+                &window
+                    .debug_a11y_tree_json()
+                    .expect("accessibility adapter is active"),
+            )
+            .expect("valid accessibility debug tree");
+            assert_eq!(tree["gpui_focus"], expected_debug_focus);
         })
         .unwrap();
     }
