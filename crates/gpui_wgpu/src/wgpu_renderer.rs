@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch,
-    ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    AtlasTextureId, BackdropBlur, Background, Bounds, DevicePixels, DrawOrder, GpuSpecs, Path,
+    Point, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_BLUR_SIGMA_PER_PASS: f32 = 64.0 / 3.0;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
@@ -165,6 +166,9 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    backdrop_blur: wgpu::RenderPipeline,
+    backdrop_composite: wgpu::RenderPipeline,
+    backdrop_copy: wgpu::RenderPipeline,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -192,6 +196,35 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    backdrop: wgpu::BindGroupLayout,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BackdropParams {
+    bounds: [f32; 4],
+    mask: [f32; 4],
+    radii: [f32; 4],
+    viewport: [f32; 2],
+    direction: [f32; 2],
+    sigma: f32,
+    pad: [u32; 3],
+}
+
+struct BackdropPassResources {
+    _bind_group: wgpu::BindGroup,
+}
+
+struct BackdropTextures {
+    _scene: wgpu::Texture,
+    scene_view: wgpu::TextureView,
+    _horizontal: wgpu::Texture,
+    horizontal_view: wgpu::TextureView,
+    _vertical: wgpu::Texture,
+    vertical_view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -225,6 +258,8 @@ struct WgpuResources {
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
+    backdrop_textures: Option<BackdropTextures>,
+    backdrop_params_buffers: Vec<wgpu::Buffer>,
 }
 
 impl WgpuResources {
@@ -233,6 +268,7 @@ impl WgpuResources {
         self.path_intermediate_view = None;
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
+        self.backdrop_textures = None;
     }
 }
 
@@ -384,15 +420,37 @@ impl WgpuRenderer {
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
         ];
+        let supports_backdrop_blur = |format: wgpu::TextureFormat| {
+            let features = context.adapter.get_texture_format_features(format);
+            features.allowed_usages.contains(
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ) && features
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        };
         let surface_format = preferred_formats
             .iter()
-            .find(|f| surface_caps.formats.contains(f))
+            .find(|format| {
+                surface_caps.formats.contains(format) && supports_backdrop_blur(**format)
+            })
             .copied()
-            .or_else(|| surface_caps.formats.iter().find(|f| !f.is_srgb()).copied())
-            .or_else(|| surface_caps.formats.first().copied())
+            .or_else(|| {
+                surface_caps
+                    .formats
+                    .iter()
+                    .find(|format| !format.is_srgb() && supports_backdrop_blur(**format))
+                    .copied()
+            })
+            .or_else(|| {
+                surface_caps
+                    .formats
+                    .iter()
+                    .find(|format| supports_backdrop_blur(**format))
+                    .copied()
+            })
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Surface reports no supported texture formats for adapter {:?}",
+                    "Surface reports no renderable, sampleable, filterable texture formats for adapter {:?}",
                     context.adapter.get_info().name
                 )
             })?;
@@ -484,11 +542,11 @@ impl WgpuRenderer {
         ]
         .into_iter()
         .find(|format| {
-            context
-                .adapter
-                .get_texture_format_features(*format)
-                .allowed_usages
-                .contains(required_usages)
+            let features = context.adapter.get_texture_format_features(*format);
+            features.allowed_usages.contains(required_usages)
+                && features
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -688,6 +746,8 @@ impl WgpuRenderer {
             path_intermediate_view: None,
             path_msaa_texture: None,
             path_msaa_view: None,
+            backdrop_textures: None,
+            backdrop_params_buffers: Vec::new(),
         };
 
         Ok(Self {
@@ -842,11 +902,46 @@ impl WgpuRenderer {
             ],
         });
 
+        let backdrop = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<BackdropParams>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
             texture,
             surfaces,
+            backdrop,
         }
     }
 
@@ -943,6 +1038,10 @@ impl WgpuRenderer {
         } else {
             None
         };
+        let backdrop_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("backdrop_blur_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop_blur.wgsl").into()),
+        });
 
         let blend_mode = match alpha_mode {
             wgpu::CompositeAlphaMode::PreMultiplied => {
@@ -1169,6 +1268,43 @@ impl WgpuRenderer {
             &shader_module,
         );
 
+        let replace_target = [Some(wgpu::ColorTargetState {
+            format: surface_format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let create_backdrop_pipeline = |name, fragment_entry| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(&format!("{name}_layout")),
+                bind_group_layouts: &[Some(&layouts.backdrop)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(name),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &backdrop_shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &backdrop_shader,
+                    entry_point: Some(fragment_entry),
+                    targets: &replace_target,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let backdrop_blur = create_backdrop_pipeline("backdrop_blur", "fs_blur");
+        let backdrop_composite = create_backdrop_pipeline("backdrop_composite", "fs_composite");
+        let backdrop_copy = create_backdrop_pipeline("backdrop_copy", "fs_copy");
+
         WgpuPipelines {
             quads,
             shadows,
@@ -1179,6 +1315,9 @@ impl WgpuRenderer {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            backdrop_blur,
+            backdrop_composite,
+            backdrop_copy,
         }
     }
 
@@ -1273,6 +1412,11 @@ impl WgpuRenderer {
             if let Some(ref texture) = resources.path_msaa_texture {
                 texture.destroy();
             }
+            if let Some(textures) = resources.backdrop_textures.as_ref() {
+                textures._scene.destroy();
+                textures._horizontal.destroy();
+                textures._vertical.destroy();
+            }
 
             if let Some(surface) = resources.surface.as_ref() {
                 surface.configure(&resources.device, &surface_config);
@@ -1311,6 +1455,69 @@ impl WgpuRenderer {
         .unwrap_or((None, None));
         resources.path_msaa_texture = path_msaa_texture;
         resources.path_msaa_view = path_msaa_view;
+    }
+
+    fn ensure_backdrop_resources(&mut self, required_passes: usize) {
+        if required_passes == 0 {
+            return;
+        }
+
+        let width = self.surface_config.width;
+        let height = self.surface_config.height;
+        let format = self.surface_config.format;
+        let resources = self.resources_mut();
+        let textures_match = resources
+            .backdrop_textures
+            .as_ref()
+            .is_some_and(|textures| {
+                textures.width == width && textures.height == height && textures.format == format
+            });
+        if !textures_match {
+            let create_texture = |label| {
+                let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                (texture, view)
+            };
+            let (scene, scene_view) = create_texture("backdrop_scene");
+            let (horizontal, horizontal_view) = create_texture("backdrop_horizontal");
+            let (vertical, vertical_view) = create_texture("backdrop_vertical");
+            resources.backdrop_textures = Some(BackdropTextures {
+                _scene: scene,
+                scene_view,
+                _horizontal: horizontal,
+                horizontal_view,
+                _vertical: vertical,
+                vertical_view,
+                width,
+                height,
+                format,
+            });
+        }
+
+        while resources.backdrop_params_buffers.len() < required_passes {
+            resources
+                .backdrop_params_buffers
+                .push(resources.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("backdrop_params"),
+                    size: std::mem::size_of::<BackdropParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
     }
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
@@ -1713,18 +1920,62 @@ impl WgpuRenderer {
                 )
             })?;
 
+        let backdrop_pass_count = scene
+            .backdrop_blurs
+            .iter()
+            .try_fold(0usize, |total, blur| {
+                let blur_passes = usize::try_from(backdrop_blur_pass_count(blur))?
+                    .checked_mul(2)
+                    .and_then(|passes| passes.checked_add(1))
+                    .context("backdrop blur pass count overflow")?;
+                total
+                    .checked_add(blur_passes)
+                    .context("backdrop blur pass count overflow")
+            })?;
+        let required_backdrop_passes = if backdrop_pass_count == 0 {
+            0
+        } else {
+            backdrop_pass_count
+                .checked_add(1)
+                .context("backdrop blur pass count overflow")?
+        };
+        self.ensure_backdrop_resources(required_backdrop_passes);
+
         let mut encoder =
             self.resources()
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+        let mut backdrop_pass_resources = Vec::new();
+        let backdrop_textures = if required_backdrop_passes == 0 {
+            None
+        } else {
+            self.resources().backdrop_textures.as_ref().map(|textures| {
+                (
+                    textures.scene_view.clone(),
+                    textures.horizontal_view.clone(),
+                    textures.vertical_view.clone(),
+                )
+            })
+        };
+        let render_view = backdrop_textures
+            .as_ref()
+            .map(|(scene, _, _)| scene)
+            .unwrap_or(target_view);
+        let params_buffers = self
+            .resources()
+            .backdrop_params_buffers
+            .get(..required_backdrop_passes)
+            .context("insufficient backdrop parameter buffers")?
+            .to_vec();
+        let mut params_buffers = params_buffers.iter();
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
+                    view: render_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
@@ -1736,7 +1987,33 @@ impl WgpuRenderer {
                 ..Default::default()
             });
 
+            let mut pending_blurs = scene.backdrop_blurs.iter().peekable();
             for batch in scene.batches() {
+                while pending_blurs
+                    .peek()
+                    .is_some_and(|blur| blur.order <= batch_first_order(scene, &batch))
+                {
+                    let Some(blur) = pending_blurs.next() else {
+                        break;
+                    };
+                    drop(pass);
+                    self.draw_backdrop_blur(
+                        &mut encoder,
+                        &mut backdrop_pass_resources,
+                        &mut params_buffers,
+                        blur,
+                        render_view,
+                        &backdrop_textures
+                            .as_ref()
+                            .context("backdrop textures unavailable")?
+                            .1,
+                        &backdrop_textures
+                            .as_ref()
+                            .context("backdrop textures unavailable")?
+                            .2,
+                    )?;
+                    pass = self.continue_main_pass(&mut encoder, render_view);
+                }
                 match batch {
                     PrimitiveBatch::Quads(range) => self.draw_instances(
                         &instance_bindings.quads,
@@ -1766,7 +2043,7 @@ impl WgpuRenderer {
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("main_pass_continued"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: target_view,
+                                view: render_view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Load,
@@ -1825,6 +2102,59 @@ impl WgpuRenderer {
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                 }
             }
+            while let Some(blur) = pending_blurs.next() {
+                drop(pass);
+                self.draw_backdrop_blur(
+                    &mut encoder,
+                    &mut backdrop_pass_resources,
+                    &mut params_buffers,
+                    blur,
+                    render_view,
+                    &backdrop_textures
+                        .as_ref()
+                        .context("backdrop textures unavailable")?
+                        .1,
+                    &backdrop_textures
+                        .as_ref()
+                        .context("backdrop textures unavailable")?
+                        .2,
+                )?;
+                pass = self.continue_main_pass(&mut encoder, render_view);
+            }
+        }
+
+        if backdrop_textures.is_some() {
+            self.draw_backdrop_pass(
+                &mut encoder,
+                &mut backdrop_pass_resources,
+                &mut params_buffers,
+                render_view,
+                target_view,
+                &BackdropParams {
+                    bounds: [
+                        0.0,
+                        0.0,
+                        self.surface_config.width as f32,
+                        self.surface_config.height as f32,
+                    ],
+                    mask: [
+                        0.0,
+                        0.0,
+                        self.surface_config.width as f32,
+                        self.surface_config.height as f32,
+                    ],
+                    radii: [0.0; 4],
+                    viewport: [
+                        self.surface_config.width as f32,
+                        self.surface_config.height as f32,
+                    ],
+                    direction: [0.0; 2],
+                    sigma: 1.0,
+                    pad: [0; 3],
+                },
+                &self.resources().pipelines.backdrop_copy,
+                wgpu::LoadOp::Clear(clear_color),
+            )?;
         }
 
         let resources = self.resources();
@@ -1839,6 +2169,172 @@ impl WgpuRenderer {
             "WebGPU frame submission validation failed",
             Arc::clone(&self.last_error),
         );
+        Ok(())
+    }
+
+    fn continue_main_pass<'a>(
+        &self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        view: &'a wgpu::TextureView,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("main_pass_continued"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        })
+    }
+
+    fn draw_backdrop_blur(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pass_resources: &mut Vec<BackdropPassResources>,
+        params_buffers: &mut std::slice::Iter<'_, wgpu::Buffer>,
+        blur: &BackdropBlur,
+        scene: &wgpu::TextureView,
+        horizontal: &wgpu::TextureView,
+        vertical: &wgpu::TextureView,
+    ) -> Result<()> {
+        let viewport = [
+            self.surface_config.width as f32,
+            self.surface_config.height as f32,
+        ];
+        let bounds = blur.bounds;
+        let mask = blur.content_mask.bounds;
+        let sigma = blur.blur_radius.0.max(1.0);
+        let pass_count = backdrop_blur_pass_count(blur);
+        let base = BackdropParams {
+            bounds: [
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            ],
+            mask: [
+                mask.origin.x.0,
+                mask.origin.y.0,
+                mask.size.width.0,
+                mask.size.height.0,
+            ],
+            radii: [
+                blur.corner_radii.top_left.0,
+                blur.corner_radii.top_right.0,
+                blur.corner_radii.bottom_right.0,
+                blur.corner_radii.bottom_left.0,
+            ],
+            viewport,
+            direction: [1.0, 0.0],
+            sigma: sigma / (pass_count as f32).sqrt(),
+            pad: [0; 3],
+        };
+
+        let mut source = scene;
+        for _ in 0..pass_count {
+            self.draw_backdrop_pass(
+                encoder,
+                pass_resources,
+                params_buffers,
+                source,
+                horizontal,
+                &base,
+                &self.resources().pipelines.backdrop_blur,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            )?;
+            self.draw_backdrop_pass(
+                encoder,
+                pass_resources,
+                params_buffers,
+                horizontal,
+                vertical,
+                &BackdropParams {
+                    direction: [0.0, 1.0],
+                    ..base
+                },
+                &self.resources().pipelines.backdrop_blur,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            )?;
+            source = vertical;
+        }
+        self.draw_backdrop_pass(
+            encoder,
+            pass_resources,
+            params_buffers,
+            vertical,
+            scene,
+            &base,
+            &self.resources().pipelines.backdrop_composite,
+            wgpu::LoadOp::Load,
+        )?;
+        Ok(())
+    }
+
+    fn draw_backdrop_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pass_resources: &mut Vec<BackdropPassResources>,
+        params_buffers: &mut std::slice::Iter<'_, wgpu::Buffer>,
+        source: &wgpu::TextureView,
+        destination: &wgpu::TextureView,
+        params: &BackdropParams,
+        pipeline: &wgpu::RenderPipeline,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> Result<()> {
+        let resources = self.resources();
+        let buffer = params_buffers
+            .next()
+            .context("insufficient backdrop parameter buffers")?;
+        resources
+            .queue
+            .write_buffer(&buffer, 0, bytemuck::bytes_of(params));
+        let bind_group = resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("backdrop_bind_group"),
+                layout: &resources.bind_group_layouts.backdrop,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: buffer.as_entire_binding(),
+                    },
+                ],
+            });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("backdrop_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: destination,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        pass_resources.push(BackdropPassResources {
+            _bind_group: bind_group,
+        });
         Ok(())
     }
 
@@ -2438,6 +2934,30 @@ impl WgpuRenderer {
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
+}
+
+fn backdrop_blur_pass_count(blur: &BackdropBlur) -> u32 {
+    let sigma = blur.blur_radius.0.max(1.0);
+    (sigma * sigma / MAX_BLUR_SIGMA_PER_PASS.powi(2))
+        .ceil()
+        .max(1.0) as u32
+}
+
+fn batch_first_order(scene: &Scene, batch: &PrimitiveBatch) -> DrawOrder {
+    match batch {
+        PrimitiveBatch::Shadows(range) => scene.shadows[range.start].order,
+        PrimitiveBatch::Quads(range) => scene.quads[range.start].order,
+        PrimitiveBatch::Paths(range) => scene.paths[range.start].order,
+        PrimitiveBatch::Underlines(range) => scene.underlines[range.start].order,
+        PrimitiveBatch::MonochromeSprites { range, .. } => {
+            scene.monochrome_sprites[range.start].order
+        }
+        PrimitiveBatch::SubpixelSprites { range, .. } => scene.subpixel_sprites[range.start].order,
+        PrimitiveBatch::PolychromeSprites { range, .. } => {
+            scene.polychrome_sprites[range.start].order
+        }
+        PrimitiveBatch::Surfaces(range) => scene.surfaces[range.start].order,
+    }
 }
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]

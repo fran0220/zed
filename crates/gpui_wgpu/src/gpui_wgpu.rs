@@ -15,9 +15,10 @@ pub use wgpu_renderer::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 mod tests {
     use super::*;
     use gpui::{
-        App, Bounds, Context, Corners, EdgeFade, HeadlessAppContext, IntoElement, Render, Window,
-        canvas, div, fill, prelude::*, px, rgb, size,
+        App, Bounds, ContentMask, Context, Corners, EdgeFade, HeadlessAppContext, IntoElement,
+        Render, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
     };
+    use image::RgbaImage;
     use std::{path::PathBuf, sync::Arc};
 
     struct HeadlessTestView;
@@ -91,6 +92,108 @@ mod tests {
                 .size_full(),
             )
         }
+    }
+
+    struct BackdropBlurTestView {
+        blur_count: usize,
+    }
+
+    impl Render for BackdropBlurTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let blur_count = self.blur_count;
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    for stripe in 0..40 {
+                        let color = if stripe % 2 == 0 {
+                            rgb(0xf4f4f4)
+                        } else {
+                            rgb(0x101820)
+                        };
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.left() + px(stripe as f32 * 4.0), bounds.top()),
+                                size(px(4.0), bounds.size.height),
+                            ),
+                            color,
+                        ));
+                    }
+
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() + px(72.0), bounds.top() + px(32.0)),
+                            size(px(16.0), px(32.0)),
+                        ),
+                        rgb(0x2563eb),
+                    ));
+
+                    let first_blur = Bounds::new(
+                        point(bounds.left() + px(40.0), bounds.top() + px(20.0)),
+                        size(px(80.0), px(56.0)),
+                    );
+                    let content_mask = ContentMask {
+                        bounds: Bounds::new(
+                            point(bounds.left() + px(48.0), bounds.top() + px(16.0)),
+                            size(px(64.0), px(64.0)),
+                        ),
+                    };
+                    if blur_count > 0 {
+                        window.with_content_mask(Some(content_mask), |window| {
+                            window.paint_backdrop_blur(
+                                first_blur,
+                                Corners::all(px(12.0)),
+                                px(12.0),
+                            );
+                        });
+                    }
+
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() + px(84.0), bounds.top() + px(36.0)),
+                            size(px(12.0), px(24.0)),
+                        ),
+                        rgb(0x16a34a),
+                    ));
+
+                    if blur_count > 1 {
+                        window.paint_backdrop_blur(
+                            Bounds::new(
+                                point(bounds.left() + px(64.0), bounds.top() + px(28.0)),
+                                size(px(48.0), px(40.0)),
+                            ),
+                            Corners::all(px(8.0)),
+                            px(6.0),
+                        );
+                    }
+
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.left() + px(76.0), bounds.top() + px(44.0)),
+                            size(px(8.0), px(12.0)),
+                        ),
+                        rgb(0xdc2626),
+                    ));
+                },
+            )
+            .size_full()
+        }
+    }
+
+    fn capture_backdrop_blur_test_image(blur_count: usize) -> anyhow::Result<RgbaImage> {
+        let text_system = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
+            Some(Box::new(
+                WgpuHeadlessRenderer::new().expect("failed to create wgpu headless renderer"),
+            ))
+        });
+        let window = cx.open_window(size(px(160.0), px(96.0)), move |_, cx: &mut App| {
+            cx.new(|_| BackdropBlurTestView { blur_count })
+        })?;
+        let window = window.into();
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })?;
+        cx.capture_screenshot(window)
     }
 
     #[test]
@@ -186,6 +289,71 @@ mod tests {
         assert!(
             faded_edge[0] + 100 < solid_center[0],
             "edge-faded quad did not fade at the top edge: edge={faded_edge:?}, center={solid_center:?}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backdrop_blur_pixels_clipping_order_and_determinism() -> anyhow::Result<()> {
+        let unblurred = capture_backdrop_blur_test_image(0)?;
+        let once_blurred = capture_backdrop_blur_test_image(1)?;
+        let twice_blurred = capture_backdrop_blur_test_image(2)?;
+        let repeated = capture_backdrop_blur_test_image(2)?;
+
+        assert_eq!(twice_blurred.as_raw(), repeated.as_raw());
+        assert_eq!(unblurred.dimensions(), (320, 192));
+
+        let changed_interior_pixels = (48 * 2..112 * 2)
+            .flat_map(|x| (20 * 2..76 * 2).map(move |y| (x, y)))
+            .filter(|&(x, y)| unblurred.get_pixel(x, y) != once_blurred.get_pixel(x, y))
+            .count();
+        assert!(
+            changed_interior_pixels > 1_000,
+            "blur did not change enough high-frequency interior pixels: {changed_interior_pixels}"
+        );
+
+        for y in 0..192 {
+            for x in 0..320 {
+                let inside_content_mask = (96..224).contains(&x) && (32..160).contains(&y);
+                let inside_blur_bounds = (80..240).contains(&x) && (40..152).contains(&y);
+                if !inside_content_mask || !inside_blur_bounds {
+                    assert_eq!(
+                        unblurred.get_pixel(x, y),
+                        once_blurred.get_pixel(x, y),
+                        "blur changed a pixel outside its clipped bounds at ({x}, {y})"
+                    );
+                }
+            }
+        }
+
+        for (x, y) in [(96, 40), (97, 40), (222, 40), (223, 40)] {
+            assert_eq!(
+                unblurred.get_pixel(x, y),
+                once_blurred.get_pixel(x, y),
+                "rounded clipping changed corner pixel ({x}, {y})"
+            );
+        }
+
+        assert_ne!(
+            unblurred.get_pixel(148, 80),
+            once_blurred.get_pixel(148, 80),
+            "content painted before the blur remained sharp"
+        );
+        assert_eq!(once_blurred.get_pixel(158, 100).0, [0xdc, 0x26, 0x26, 0xff]);
+        assert_eq!(
+            once_blurred.get_pixel(180, 96).0,
+            [0x16, 0xa3, 0x4a, 0xff],
+            "content painted after the first blur was not preserved"
+        );
+        assert_ne!(
+            once_blurred.get_pixel(180, 96),
+            twice_blurred.get_pixel(180, 96),
+            "the second blur did not consume content painted after the first blur"
+        );
+        assert_eq!(
+            twice_blurred.get_pixel(158, 100).0,
+            [0xdc, 0x26, 0x26, 0xff]
         );
 
         Ok(())

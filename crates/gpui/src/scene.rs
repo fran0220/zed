@@ -50,9 +50,8 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
-    /// Backdrop-blur regions — deliberately OUTSIDE the primitive batch
-    /// stream: the renderer breaks its render pass at each blur's order to
-    /// snapshot the framebuffer (macOS Metal; other renderers ignore them).
+    /// Backdrop-blur regions — deliberately outside the primitive batch
+    /// stream so renderers can snapshot the framebuffer at each blur's order.
     pub backdrop_blurs: Vec<BackdropBlur>,
 }
 
@@ -225,6 +224,7 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
         }
     }
 }
@@ -288,6 +288,41 @@ mod tests {
         replayed.replay(0..source.len(), &source);
 
         assert!(replayed.is_empty());
+    }
+
+    #[test]
+    fn backdrop_blurs_split_same_kind_primitive_batches() {
+        let shadow = |order| Shadow {
+            order,
+            blur_radius: ScaledPixels::default(),
+            bounds: Bounds::default(),
+            corner_radii: Corners::default(),
+            content_mask: ContentMask::default(),
+            color: Hsla::default(),
+            element_bounds: Bounds::default(),
+            element_corner_radii: Corners::default(),
+            inset: 0,
+            pad: 0,
+        };
+        let mut scene = Scene {
+            shadows: vec![shadow(1), shadow(2), shadow(4)],
+            backdrop_blurs: vec![BackdropBlur {
+                order: 3,
+                blur_radius: ScaledPixels::default(),
+                bounds: Bounds::default(),
+                content_mask: ContentMask::default(),
+                corner_radii: Corners::default(),
+            }],
+            ..Scene::default()
+        };
+        scene.finish();
+
+        let batches = scene.batches().collect::<Vec<_>>();
+        assert!(matches!(
+            batches.as_slice(),
+            [PrimitiveBatch::Shadows(first), PrimitiveBatch::Shadows(second)]
+                if first == &(0..2) && second == &(2..3)
+        ));
     }
 }
 
@@ -384,6 +419,7 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -422,6 +458,15 @@ impl<'a> Iterator for BatchIterator<'a> {
 
         let first = orders_and_kinds[0];
         let second = orders_and_kinds[1];
+        while self
+            .backdrop_blurs_iter
+            .next_if(|blur| first.0.is_some_and(|order| blur.order <= order))
+            .is_some()
+        {}
+        let next_blur_order = self
+            .backdrop_blurs_iter
+            .peek()
+            .map_or(u32::MAX, |blur| blur.order);
         let (batch_kind, max_order_and_kind) = if first.0.is_some() {
             (first.1, (second.0.unwrap_or(u32::MAX), second.1))
         } else {
@@ -435,7 +480,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.shadows_iter.next();
                 while self
                     .shadows_iter
-                    .next_if(|shadow| (shadow.order, batch_kind) < max_order_and_kind)
+                    .next_if(|shadow| {
+                        shadow.order < next_blur_order
+                            && (shadow.order, batch_kind) < max_order_and_kind
+                    })
                     .is_some()
                 {
                     shadows_end += 1;
@@ -449,7 +497,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.quads_iter.next();
                 while self
                     .quads_iter
-                    .next_if(|quad| (quad.order, batch_kind) < max_order_and_kind)
+                    .next_if(|quad| {
+                        quad.order < next_blur_order
+                            && (quad.order, batch_kind) < max_order_and_kind
+                    })
                     .is_some()
                 {
                     quads_end += 1;
@@ -463,7 +514,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.paths_iter.next();
                 while self
                     .paths_iter
-                    .next_if(|path| (path.order, batch_kind) < max_order_and_kind)
+                    .next_if(|path| {
+                        path.order < next_blur_order
+                            && (path.order, batch_kind) < max_order_and_kind
+                    })
                     .is_some()
                 {
                     paths_end += 1;
@@ -477,7 +531,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.underlines_iter.next();
                 while self
                     .underlines_iter
-                    .next_if(|underline| (underline.order, batch_kind) < max_order_and_kind)
+                    .next_if(|underline| {
+                        underline.order < next_blur_order
+                            && (underline.order, batch_kind) < max_order_and_kind
+                    })
                     .is_some()
                 {
                     underlines_end += 1;
@@ -493,7 +550,8 @@ impl<'a> Iterator for BatchIterator<'a> {
                 while self
                     .monochrome_sprites_iter
                     .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
+                        sprite.order < next_blur_order
+                            && (sprite.order, batch_kind) < max_order_and_kind
                             && sprite.tile.texture_id == texture_id
                     })
                     .is_some()
@@ -514,7 +572,8 @@ impl<'a> Iterator for BatchIterator<'a> {
                 while self
                     .subpixel_sprites_iter
                     .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
+                        sprite.order < next_blur_order
+                            && (sprite.order, batch_kind) < max_order_and_kind
                             && sprite.tile.texture_id == texture_id
                     })
                     .is_some()
@@ -535,7 +594,8 @@ impl<'a> Iterator for BatchIterator<'a> {
                 while self
                     .polychrome_sprites_iter
                     .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
+                        sprite.order < next_blur_order
+                            && (sprite.order, batch_kind) < max_order_and_kind
                             && sprite.tile.texture_id == texture_id
                     })
                     .is_some()
@@ -554,7 +614,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_iter.next();
                 while self
                     .surfaces_iter
-                    .next_if(|surface| (surface.order, batch_kind) < max_order_and_kind)
+                    .next_if(|surface| {
+                        surface.order < next_blur_order
+                            && (surface.order, batch_kind) < max_order_and_kind
+                    })
                     .is_some()
                 {
                     surfaces_end += 1;
@@ -671,8 +734,7 @@ impl From<Underline> for Primitive {
 
 /// A within-window backdrop blur region: the renderer snapshots everything
 /// painted below this order and paints it back gaussian-blurred inside the
-/// rounded bounds (frosted-glass popovers). macOS Metal only — see
-/// [`crate::Window::paint_backdrop_blur`].
+/// rounded bounds. See [`crate::Window::paint_backdrop_blur`].
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
