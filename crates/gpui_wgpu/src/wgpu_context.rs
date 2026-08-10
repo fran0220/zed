@@ -3,6 +3,7 @@ use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui_util::ResultExt;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
@@ -15,6 +16,7 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     device_lost: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,15 +176,8 @@ impl WgpuContext {
         color_texture_format: TextureFormat,
     ) -> Self {
         let device_lost = Arc::new(AtomicBool::new(false));
-        device.set_device_lost_callback({
-            let device_lost = Arc::clone(&device_lost);
-            move |reason, message| {
-                log::error!("wgpu device lost: reason={reason:?}, message={message}");
-                if reason != wgpu::DeviceLostReason::Destroyed {
-                    device_lost.store(true, Ordering::Relaxed);
-                }
-            }
-        });
+        let last_error = Arc::new(Mutex::new(None));
+        Self::install_device_callbacks(&device, &device_lost, &last_error);
 
         let adapter_info = adapter.get_info();
         log::info!(
@@ -205,6 +200,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             device_lost,
+            last_error,
         }
     }
 
@@ -271,15 +267,8 @@ impl WgpuContext {
         let device_lost = Arc::new(AtomicBool::new(false));
         let (device, queue, dual_source_blending, color_texture_format) =
             Self::create_device(&adapter).await?;
-        device.set_device_lost_callback({
-            let device_lost = Arc::clone(&device_lost);
-            move |reason, message| {
-                log::error!("wgpu device lost: reason={reason:?}, message={message}");
-                if reason != wgpu::DeviceLostReason::Destroyed {
-                    device_lost.store(true, Ordering::Relaxed);
-                }
-            }
-        });
+        let last_error = Arc::new(Mutex::new(None));
+        Self::install_device_callbacks(&device, &device_lost, &last_error);
         log::info!(
             "Browser graphics initialized: requested={preference:?}, selected={backend:?}, \
              adapter={:?}, limits={:?}, dual_source_blending={dual_source_blending}",
@@ -296,8 +285,36 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             device_lost,
+            last_error,
         };
         Ok(PreparedWebGraphics { context, surface })
+    }
+
+    fn install_device_callbacks(
+        device: &wgpu::Device,
+        device_lost: &Arc<AtomicBool>,
+        last_error: &Arc<Mutex<Option<String>>>,
+    ) {
+        device.set_device_lost_callback({
+            let device_lost = Arc::clone(device_lost);
+            move |reason, message| {
+                log::error!("wgpu device lost: reason={reason:?}, message={message}");
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    device_lost.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        device.on_uncaptured_error({
+            let last_error = Arc::clone(last_error);
+            Arc::new(move |error| {
+                let error = error.to_string();
+                log::error!("Uncaptured wgpu error: {error}");
+                let mut guard = last_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = Some(error);
+            })
+        });
     }
 
     async fn create_device(
@@ -629,6 +646,10 @@ impl WgpuContext {
     /// Returns a clone of the device_lost flag for sharing with renderers.
     pub(crate) fn device_lost_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.device_lost)
+    }
+
+    pub(crate) fn last_error(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.last_error)
     }
 }
 

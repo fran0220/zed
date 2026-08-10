@@ -9,7 +9,19 @@ struct SubpixelSprite {
     tile: AtlasTile,
     transformation: TransformationMatrix,
 }
-@group(1) @binding(0) var<storage, read> b_subpixel_sprites: array<SubpixelSprite>;
+
+fn load_subpixel_sprite(instance_id: u32) -> SubpixelSprite {
+    var cursor = instance_cursor(instance_id * 28u);
+    return SubpixelSprite(
+        read_word(&cursor),
+        read_word(&cursor),
+        read_bounds(&cursor),
+        read_bounds(&cursor),
+        read_hsla(&cursor),
+        read_atlas_tile(&cursor),
+        read_transformation(&cursor),
+    );
+}
 
 struct SubpixelSpriteOutput {
     @builtin(position) position: vec4<f32>,
@@ -26,7 +38,7 @@ struct SubpixelSpriteFragmentOutput {
 @vertex
 fn vs_subpixel_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SubpixelSpriteOutput {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let sprite = b_subpixel_sprites[instance_id];
+    let sprite = load_subpixel_sprite(instance_id);
 
     var out = SubpixelSpriteOutput();
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);

@@ -1317,10 +1317,10 @@ struct SurfaceParams {
     content_mask: Bounds,
 }
 
-@group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
-@group(1) @binding(1) var t_y: texture_2d<f32>;
-@group(1) @binding(2) var t_cb_cr: texture_2d<f32>;
-@group(1) @binding(3) var s_surface: sampler;
+@group(1) @binding(1) var<uniform> surface_locals: SurfaceParams;
+@group(1) @binding(2) var t_y: texture_2d<f32>;
+@group(1) @binding(3) var t_cb_cr: texture_2d<f32>;
+@group(1) @binding(4) var s_surface: sampler;
 
 const ycbcr_to_RGB = mat4x4<f32>(
     vec4<f32>( 1.0000f,  1.0000f,  1.0000f, 0.0),

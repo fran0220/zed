@@ -18,6 +18,39 @@ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
+#[cfg(target_family = "wasm")]
+fn observe_error_scope(
+    scope: wgpu::ErrorScopeGuard,
+    label: &'static str,
+    last_error: Arc<Mutex<Option<String>>>,
+) {
+    let error_future = scope.pop();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Some(error) = error_future.await {
+            let error = format!("{label}: {error}");
+            log::error!("{error}");
+            let mut guard = last_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(error);
+        }
+    });
+}
+
+#[cfg(target_family = "wasm")]
+fn observe_shader_compilation(shader: &wgpu::ShaderModule, label: &'static str) {
+    let compilation_info = shader.get_compilation_info();
+    wasm_bindgen_futures::spawn_local(async move {
+        for message in compilation_info.await.messages {
+            log::warn!(
+                "WebGPU shader diagnostic for {label} ({:?}): {}",
+                message.message_type,
+                message.message
+            );
+        }
+    });
+}
+
 /// Shader variant for backends with storage buffer support: the shared shader
 /// logic plus the storage-buffer instance transport.
 const STORAGE_BUFFER_SHADERS: &str = concat!(
@@ -502,6 +535,9 @@ impl WgpuRenderer {
         let alpha_mode = surface_config.alpha_mode;
         let queue = Arc::clone(&context.queue);
         let device = Arc::clone(&context.device);
+        let last_error = context.last_error();
+        #[cfg(target_family = "wasm")]
+        let initialization_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let max_texture_size = device.limits().max_texture_dimension_2d;
         let rendering_params = RenderingParameters::new(&context.adapter, surface_format);
         let uses_webgl_instance_data = context.uses_webgl_instance_data();
@@ -628,12 +664,12 @@ impl WgpuRenderer {
 
         let adapter_info = context.adapter.get_info();
 
-        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let last_error_clone = Arc::clone(&last_error);
-        device.on_uncaptured_error(Arc::new(move |error| {
-            let mut guard = last_error_clone.lock().unwrap();
-            *guard = Some(error.to_string());
-        }));
+        #[cfg(target_family = "wasm")]
+        observe_error_scope(
+            initialization_scope,
+            "WebGPU renderer initialization validation failed",
+            Arc::clone(&last_error),
+        );
 
         let resources = WgpuResources {
             device,
@@ -766,7 +802,7 @@ impl WgpuRenderer {
             label: Some("surfaces_layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
+                    binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -774,16 +810,6 @@ impl WgpuRenderer {
                         min_binding_size: NonZeroU64::new(
                             std::mem::size_of::<SurfaceParams>() as u64
                         ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
                     },
                     count: None,
                 },
@@ -799,6 +825,16 @@ impl WgpuRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -893,12 +929,17 @@ impl WgpuRenderer {
             label: Some("gpui_shaders"),
             source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
+        #[cfg(target_family = "wasm")]
+        observe_shader_compilation(&shader_module, "gpui_shaders");
 
         let subpixel_shader_module = if dual_source_blending {
-            Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpui_subpixel_shaders"),
                 source: wgpu::ShaderSource::Wgsl(SUBPIXEL_SHADERS.into()),
-            }))
+            });
+            #[cfg(target_family = "wasm")]
+            observe_shader_compilation(&shader, "gpui_subpixel_shaders");
+            Some(shader)
         } else {
             None
         };
@@ -1786,9 +1827,18 @@ impl WgpuRenderer {
             }
         }
 
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        let resources = self.resources();
+        #[cfg(target_family = "wasm")]
+        let submission_scope = resources
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        resources.queue.submit(std::iter::once(encoder.finish()));
+        #[cfg(target_family = "wasm")]
+        observe_error_scope(
+            submission_scope,
+            "WebGPU frame submission validation failed",
+            Arc::clone(&self.last_error),
+        );
         Ok(())
     }
 
@@ -2509,6 +2559,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shader_resource_bindings_are_unique() {
+        assert_unique_resource_bindings(STORAGE_BUFFER_SHADERS);
+        assert_unique_resource_bindings(WEBGL_SHADERS);
+        assert_unique_resource_bindings(SUBPIXEL_SHADERS);
+    }
+
+    fn assert_unique_resource_bindings(source: &str) {
+        let module = naga::front::wgsl::parse_str(source).expect("shader should parse");
+        let mut bindings = std::collections::HashSet::new();
+        for (_, variable) in module.global_variables.iter() {
+            if let Some(binding) = &variable.binding {
+                assert!(
+                    bindings.insert((binding.group, binding.binding)),
+                    "shader resource binding ({}, {}) is declared more than once",
+                    binding.group,
+                    binding.binding
+                );
+            }
+        }
+    }
+
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
         let module = naga::front::wgsl::parse_str(source).expect("shader should parse");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
@@ -2517,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn webgl_record_sizes_match_shader_word_strides() {
+    fn record_sizes_match_shader_word_strides() {
         assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PathRasterizationVertex>(), 26 * 4);
