@@ -2,8 +2,8 @@ use std::cell::RefCell;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, ElementId, SharedString, Task, Window, WindowBounds, WindowOptions, div,
-    px, rgb, size,
+    App, Bounds, Context, ElementId, Role, SharedString, Task, Window, WindowBounds, WindowOptions,
+    div, px, rgb, size,
 };
 
 thread_local! {
@@ -95,7 +95,7 @@ struct Run {
 
 struct HelloWeb {
     browser_smoke: bool,
-    smoke_clicked: bool,
+    smoke_clicks: u8,
     selected_preset: Preset,
     current_run: Option<Run>,
     history: Vec<SharedString>,
@@ -113,7 +113,7 @@ impl HelloWeb {
         }
         Self {
             browser_smoke,
-            smoke_clicked: false,
+            smoke_clicks: 0,
             selected_preset: Preset::TenMillion,
             current_run: None,
             history: Vec::new(),
@@ -214,32 +214,41 @@ impl Render for HelloWeb {
         if self.browser_smoke {
             return div()
                 .id("browser-smoke-target")
+                .focusable()
+                .tab_stop(true)
+                .role(Role::Button)
+                .aria_label("GPUI browser smoke target")
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(if self.smoke_clicked {
+                .bg(rgb(if self.smoke_clicks > 0 {
                     ACCENT_GREEN
                 } else {
                     BG_BASE
                 }))
-                .text_color(rgb(if self.smoke_clicked {
+                .text_color(rgb(if self.smoke_clicks > 0 {
                     BG_BASE
                 } else {
                     TEXT_PRIMARY
                 }))
                 .text_xl()
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.smoke_clicked = true;
+                    this.smoke_clicks = this.smoke_clicks.saturating_add(1);
                     if let Some(body) = web_sys::window()
                         .and_then(|window| window.document())
                         .and_then(|document| document.body())
                     {
                         body.set_attribute("data-gpui-smoke", "clicked").ok();
+                        body.set_attribute(
+                            "data-gpui-smoke-clicks",
+                            &this.smoke_clicks.to_string(),
+                        )
+                        .ok();
                     }
                     cx.notify();
                 }))
-                .child(if self.smoke_clicked {
+                .child(if self.smoke_clicks > 0 {
                     "GPUI browser smoke clicked"
                 } else {
                     "GPUI browser smoke ready"

@@ -29,7 +29,8 @@
     </head>
     <body>
         <script>
-            if (new URLSearchParams(location.search).get("smoke") === "1") {
+            const smokeParameters = new URLSearchParams(location.search);
+            if (smokeParameters.get("smoke") === "1") {
                 const nextFrame = () => new Promise(requestAnimationFrame);
                 const waitFor = async (predicate, timeout = 8000) => {
                     const deadline = performance.now() + timeout;
@@ -47,26 +48,43 @@
 
                         const canvas = document.querySelector("canvas");
                         if (!canvas?.isConnected) throw new Error("GPUI canvas is not connected");
+                        const testAccessibility = smokeParameters.get("a11y") === "1";
+                        const canvasBounds = canvas.getBoundingClientRect();
+                        let accessibilityButton;
+                        if (testAccessibility) {
+                            await waitFor(() =>
+                                document.querySelector('button[aria-label="GPUI browser smoke target"]'),
+                            );
+                            accessibilityButton = document.querySelector(
+                                'button[aria-label="GPUI browser smoke target"]',
+                            );
+                            const accessibilityBounds = accessibilityButton.getBoundingClientRect();
+                            const boundsMatch = ["left", "top", "width", "height"].every(
+                                (edge) => Math.abs(canvasBounds[edge] - accessibilityBounds[edge]) <= 1,
+                            );
+                            if (!boundsMatch) throw new Error("accessibility bounds do not match the canvas");
+                            accessibilityButton.focus();
+                            await waitFor(() => document.activeElement === accessibilityButton);
+                            document.body.dataset.gpuiA11y = "pass";
+                        }
                         document.body.dataset.gpuiSmokePhase = "click";
 
-                        const bounds = canvas.getBoundingClientRect();
                         const eventInit = {
                             bubbles: true,
                             button: 0,
                             buttons: 1,
-                            clientX: bounds.left + bounds.width / 2,
-                            clientY: bounds.top + bounds.height / 2,
+                            clientX: canvasBounds.left + canvasBounds.width / 2,
+                            clientY: canvasBounds.top + canvasBounds.height / 2,
                             pointerId: 1,
                             pointerType: "mouse",
                         };
                         canvas.dispatchEvent(new PointerEvent("pointerdown", eventInit));
                         canvas.dispatchEvent(new PointerEvent("pointerup", { ...eventInit, buttons: 0 }));
-                        await waitFor(() => document.body.dataset.gpuiSmoke === "clicked");
-                        await new Promise((resolve) => setTimeout(resolve, 250));
+                        await waitFor(() => document.body.dataset.gpuiSmokeClicks === "1");
                         if (!canvas.isConnected) throw new Error("GPUI canvas was removed after launch");
 
                         document.body.dataset.gpuiPainted = "true";
-                        document.body.dataset.gpuiRenderer = canvas.getContext("webgl2") ? "webgl2" : "unknown";
+                        document.body.dataset.gpuiRenderer = canvas.dataset.gpuiRenderer ?? "unknown";
                         document.body.dataset.gpuiIsolated = String(crossOriginIsolated);
                         document.body.dataset.gpuiSmokeResult = "pass";
                     } catch (error) {

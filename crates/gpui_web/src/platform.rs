@@ -12,7 +12,7 @@ use gpui::{
     PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task,
     ThermalState, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
-use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
+use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuBackend, WgpuContext, wgpu};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -194,7 +194,7 @@ async fn initialize_graphics(
     WgpuContext,
     wgpu::Surface<'static>,
 )> {
-    match preference {
+    let graphics = match preference {
         WebBackendPreference::Auto => {
             let webgpu_canvas = WebWindow::prepare_canvas(browser_window)?;
             let webgpu_result = if wgpu::util::is_browser_webgpu_supported().await {
@@ -206,7 +206,7 @@ async fn initialize_graphics(
             };
             match webgpu_result {
                 Ok(PreparedWebGraphics { context, surface }) => {
-                    return Ok((webgpu_canvas, context, surface));
+                    Ok((webgpu_canvas, context, surface))
                 }
                 Err(webgpu_error) => {
                     let canvas: &web_sys::Element = webgpu_canvas.as_ref();
@@ -260,7 +260,17 @@ async fn initialize_graphics(
                 }
             }
         }
-    }
+    };
+    let (canvas, context, surface) = graphics?;
+    let renderer = match context.backend() {
+        WgpuBackend::BrowserWebGpu => "webgpu",
+        WgpuBackend::Gl => "webgl2",
+        _ => "unknown",
+    };
+    canvas
+        .set_attribute("data-gpui-renderer", renderer)
+        .map_err(|error| anyhow::anyhow!("Failed to report browser graphics backend: {error:?}"))?;
+    Ok((canvas, context, surface))
 }
 
 impl Platform for WebPlatform {

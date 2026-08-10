@@ -105,7 +105,7 @@ def screenshot_contains_clicked_view(path):
     return green_pixels >= 50_000 and dark_pixels >= 20
 
 
-def run_case(chrome, base_url, query):
+def run_case(chrome, base_url, query, expected_renderer, disable_webgpu=False, test_accessibility=False):
     with tempfile.TemporaryDirectory(prefix="gpui-web-chrome-") as profile:
         screenshot = pathlib.Path(profile) / "smoke.png"
         base_command = [
@@ -113,15 +113,17 @@ def run_case(chrome, base_url, query):
             "--headless=new",
             "--no-sandbox",
             "--enable-unsafe-swiftshader",
-            "--disable-features=WebGPU",
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-default-apps",
             "--disable-sync",
+            "--force-device-scale-factor=2",
             "--metrics-recording-only",
             "--no-first-run",
             f"--user-data-dir={profile}",
         ]
+        if disable_webgpu:
+            base_command.append("--disable-features=WebGPU")
         url = f"{base_url}/?smoke=1&{query}"
         command = [
             *base_command,
@@ -145,10 +147,13 @@ def run_case(chrome, base_url, query):
             )
         required = (
             'data-gpui-smoke="clicked"',
+            'data-gpui-smoke-clicks="1"',
             'data-gpui-painted="true"',
-            'data-gpui-renderer="webgl2"',
+            f'data-gpui-renderer="{expected_renderer}"',
             'data-gpui-isolated="true"',
         )
+        if test_accessibility:
+            required = (*required, 'data-gpui-a11y="pass"')
         missing = [attribute for attribute in required if attribute not in output]
         if missing:
             raise RuntimeError(f"{query}: missing browser evidence: {', '.join(missing)}")
@@ -173,6 +178,11 @@ def main():
     parser = argparse.ArgumentParser(description="Run hello_web in real headless Chrome")
     parser.add_argument("--chrome", help="path to Chrome or Chromium")
     parser.add_argument("--no-build", action="store_true", help="reuse the existing dist directory")
+    parser.add_argument(
+        "--webgpu",
+        action="store_true",
+        help="also require forced WebGPU and Auto-to-WebGPU rendering",
+    )
     args = parser.parse_args()
 
     chrome = find_chrome(args.chrome)
@@ -195,10 +205,16 @@ def main():
             if response.headers.get("Cross-Origin-Opener-Policy") != "same-origin":
                 raise RuntimeError("test server did not send COOP")
 
-        run_case(chrome, base_url, "backend=webgl")
-        print("PASS forced WebGL: rendered div/text, retained canvas, pointer click")
-        run_case(chrome, base_url, "backend=auto")
+        run_case(chrome, base_url, "backend=webgl&a11y=1", "webgl2", test_accessibility=True)
+        print("PASS forced WebGL: rendered div/text, retained canvas and pointer click")
+        run_case(chrome, base_url, "backend=auto", "webgl2", disable_webgpu=True)
         print("PASS Auto with WebGPU disabled -> WebGL: rendered div/text, retained canvas, pointer click")
+        if args.webgpu:
+            run_case(chrome, base_url, "backend=webgpu", "webgpu")
+            print("PASS forced WebGPU: rendered div/text, retained canvas, pointer click")
+            run_case(chrome, base_url, "backend=auto", "webgpu")
+            print("PASS Auto -> WebGPU: rendered div/text, retained canvas, pointer click")
+        print("PASS accessibility mirror: role, focus and DPR-adjusted bounds")
         print("PASS response headers: COOP/COEP; crossOriginIsolated=true")
     finally:
         server.shutdown()
