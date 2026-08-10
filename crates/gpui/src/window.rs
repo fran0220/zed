@@ -4289,10 +4289,11 @@ impl Window {
 
     /// Paint a within-window backdrop blur: everything already painted
     /// beneath `bounds` is snapshotted and painted back gaussian-blurred
-    /// inside the rounded rect (frosted-glass popovers). macOS Metal only —
-    /// other renderers ignore it, so callers keep a translucent fill over it
-    /// and the fallback is merely unblurred. Content painted AFTER this call
-    /// composites on top of the blur.
+    /// inside the rounded rect (frosted-glass popovers). Metal and WGPU
+    /// renderers support it; other renderers, invalid radii, and blur regions
+    /// beyond a renderer's bounded per-frame budget fall back to an unblurred
+    /// backdrop. Callers should keep a translucent fill over it. Content
+    /// painted AFTER this call composites on top of the blur.
     pub fn paint_backdrop_blur(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -4300,6 +4301,9 @@ impl Window {
         blur_radius: Pixels,
     ) {
         self.invalidator.debug_assert_paint();
+        if !blur_radius.0.is_finite() || blur_radius.0 < 0.0 {
+            return;
+        }
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask().scale(scale_factor);
         // Invisible splitter primitive: forces a batch boundary at this order

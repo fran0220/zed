@@ -105,6 +105,9 @@ impl Scene {
     }
 
     pub fn insert_backdrop_blur(&mut self, mut blur: BackdropBlur) {
+        if !blur.blur_radius.0.is_finite() || blur.blur_radius.0 < 0.0 {
+            return;
+        }
         let clipped_bounds = blur.bounds.intersect(&blur.content_mask.bounds);
         if clipped_bounds.is_empty() {
             return;
@@ -288,6 +291,31 @@ mod tests {
         replayed.replay(0..source.len(), &source);
 
         assert!(replayed.is_empty());
+    }
+
+    #[test]
+    fn invalid_backdrop_blur_radii_are_ignored() {
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: ScaledPixels::from(100.),
+                height: ScaledPixels::from(100.),
+            },
+        };
+        let mut scene = Scene::default();
+
+        for radius in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            scene.insert_backdrop_blur(BackdropBlur {
+                order: 0,
+                blur_radius: ScaledPixels(radius),
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+            });
+        }
+
+        assert!(scene.backdrop_blurs.is_empty());
+        assert_eq!(scene.len(), 0);
     }
 
     #[test]

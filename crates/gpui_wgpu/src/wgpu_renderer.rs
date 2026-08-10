@@ -16,6 +16,12 @@ use std::sync::{Arc, Mutex};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 const MAX_BLUR_SIGMA_PER_PASS: f32 = 64.0 / 3.0;
+// Backdrop blur uses two full-frame render passes per variance-splitting iteration,
+// plus one composite pass per region. Keep both individual radii and aggregate
+// frame work bounded; unsupported regions fall back to their unblurred backdrop.
+const MAX_BACKDROP_BLUR_ITERATIONS_PER_REGION: u32 = 16;
+const MAX_BACKDROP_BLUR_RENDER_PASSES_PER_FRAME: usize = 64;
+const MAX_BACKDROP_BLUR_PARAMETER_BUFFERS: usize = MAX_BACKDROP_BLUR_RENDER_PASSES_PER_FRAME + 1;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
@@ -1458,6 +1464,7 @@ impl WgpuRenderer {
     }
 
     fn ensure_backdrop_resources(&mut self, required_passes: usize) {
+        let required_passes = required_passes.min(MAX_BACKDROP_BLUR_PARAMETER_BUFFERS);
         if required_passes == 0 {
             return;
         }
@@ -1920,25 +1927,21 @@ impl WgpuRenderer {
                 )
             })?;
 
+        let mut remaining_backdrop_passes = MAX_BACKDROP_BLUR_RENDER_PASSES_PER_FRAME;
         let backdrop_pass_count = scene
             .backdrop_blurs
             .iter()
-            .try_fold(0usize, |total, blur| {
-                let blur_passes = usize::try_from(backdrop_blur_pass_count(blur))?
-                    .checked_mul(2)
-                    .and_then(|passes| passes.checked_add(1))
-                    .context("backdrop blur pass count overflow")?;
-                total
-                    .checked_add(blur_passes)
-                    .context("backdrop blur pass count overflow")
-            })?;
+            .filter_map(|blur| {
+                planned_backdrop_blur_pass_count(blur, &mut remaining_backdrop_passes)
+            })
+            .map(backdrop_blur_render_pass_count)
+            .sum::<usize>();
         let required_backdrop_passes = if backdrop_pass_count == 0 {
             0
         } else {
-            backdrop_pass_count
-                .checked_add(1)
-                .context("backdrop blur pass count overflow")?
+            backdrop_pass_count + 1
         };
+        debug_assert!(required_backdrop_passes <= MAX_BACKDROP_BLUR_PARAMETER_BUFFERS);
         self.ensure_backdrop_resources(required_backdrop_passes);
 
         let mut encoder =
@@ -1988,6 +1991,7 @@ impl WgpuRenderer {
             });
 
             let mut pending_blurs = scene.backdrop_blurs.iter().peekable();
+            let mut remaining_backdrop_passes = MAX_BACKDROP_BLUR_RENDER_PASSES_PER_FRAME;
             for batch in scene.batches() {
                 while pending_blurs
                     .peek()
@@ -1996,12 +2000,18 @@ impl WgpuRenderer {
                     let Some(blur) = pending_blurs.next() else {
                         break;
                     };
+                    let Some(pass_count) =
+                        planned_backdrop_blur_pass_count(blur, &mut remaining_backdrop_passes)
+                    else {
+                        continue;
+                    };
                     drop(pass);
                     self.draw_backdrop_blur(
                         &mut encoder,
                         &mut backdrop_pass_resources,
                         &mut params_buffers,
                         blur,
+                        pass_count,
                         render_view,
                         &backdrop_textures
                             .as_ref()
@@ -2103,12 +2113,18 @@ impl WgpuRenderer {
                 }
             }
             while let Some(blur) = pending_blurs.next() {
+                let Some(pass_count) =
+                    planned_backdrop_blur_pass_count(blur, &mut remaining_backdrop_passes)
+                else {
+                    continue;
+                };
                 drop(pass);
                 self.draw_backdrop_blur(
                     &mut encoder,
                     &mut backdrop_pass_resources,
                     &mut params_buffers,
                     blur,
+                    pass_count,
                     render_view,
                     &backdrop_textures
                         .as_ref()
@@ -2199,6 +2215,7 @@ impl WgpuRenderer {
         pass_resources: &mut Vec<BackdropPassResources>,
         params_buffers: &mut std::slice::Iter<'_, wgpu::Buffer>,
         blur: &BackdropBlur,
+        pass_count: u32,
         scene: &wgpu::TextureView,
         horizontal: &wgpu::TextureView,
         vertical: &wgpu::TextureView,
@@ -2210,7 +2227,6 @@ impl WgpuRenderer {
         let bounds = blur.bounds;
         let mask = blur.content_mask.bounds;
         let sigma = blur.blur_radius.0.max(1.0);
-        let pass_count = backdrop_blur_pass_count(blur);
         let base = BackdropParams {
             bounds: [
                 bounds.origin.x.0,
@@ -2936,11 +2952,34 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
-fn backdrop_blur_pass_count(blur: &BackdropBlur) -> u32 {
-    let sigma = blur.blur_radius.0.max(1.0);
-    (sigma * sigma / MAX_BLUR_SIGMA_PER_PASS.powi(2))
+fn backdrop_blur_pass_count(blur: &BackdropBlur) -> Option<u32> {
+    let radius = blur.blur_radius.0;
+    if !radius.is_finite() || radius < 0.0 {
+        return None;
+    }
+
+    let sigma = radius.max(1.0);
+    let pass_count = (sigma * sigma / MAX_BLUR_SIGMA_PER_PASS.powi(2))
         .ceil()
-        .max(1.0) as u32
+        .max(1.0) as u32;
+    (pass_count <= MAX_BACKDROP_BLUR_ITERATIONS_PER_REGION).then_some(pass_count)
+}
+
+fn backdrop_blur_render_pass_count(pass_count: u32) -> usize {
+    pass_count as usize * 2 + 1
+}
+
+fn planned_backdrop_blur_pass_count(
+    blur: &BackdropBlur,
+    remaining_render_passes: &mut usize,
+) -> Option<u32> {
+    let pass_count = backdrop_blur_pass_count(blur)?;
+    let render_pass_count = backdrop_blur_render_pass_count(pass_count);
+    if render_pass_count > *remaining_render_passes {
+        return None;
+    }
+    *remaining_render_passes -= render_pass_count;
+    Some(pass_count)
 }
 
 fn batch_first_order(scene: &Scene, batch: &PrimitiveBatch) -> DrawOrder {
@@ -3058,7 +3097,57 @@ impl RenderingParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{MonochromeSprite, PolychromeSprite, Quad, Shadow, SubpixelSprite, Underline};
+    use gpui::{
+        ContentMask, Corners, MonochromeSprite, PolychromeSprite, Quad, Shadow, SubpixelSprite,
+        Underline,
+    };
+
+    fn backdrop_blur_with_radius(radius: f32) -> BackdropBlur {
+        BackdropBlur {
+            order: 0,
+            blur_radius: ScaledPixels(radius),
+            bounds: Bounds::default(),
+            content_mask: ContentMask {
+                bounds: Bounds::default(),
+            },
+            corner_radii: Corners::default(),
+        }
+    }
+
+    #[test]
+    fn backdrop_blur_rejects_invalid_and_unbounded_radii() {
+        assert_eq!(
+            backdrop_blur_pass_count(&backdrop_blur_with_radius(24.0)),
+            Some(2)
+        );
+        for radius in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            assert_eq!(
+                backdrop_blur_pass_count(&backdrop_blur_with_radius(radius)),
+                None,
+                "radius {radius:?} should fall back to an unblurred backdrop"
+            );
+        }
+    }
+
+    #[test]
+    fn backdrop_blur_frame_work_has_a_hard_budget() {
+        let blur = backdrop_blur_with_radius(1.0);
+        let mut remaining = MAX_BACKDROP_BLUR_RENDER_PASSES_PER_FRAME;
+        let mut accepted_render_passes = 0;
+        let mut accepted_regions = 0;
+
+        for _ in 0..1_000 {
+            if let Some(pass_count) = planned_backdrop_blur_pass_count(&blur, &mut remaining) {
+                accepted_render_passes += backdrop_blur_render_pass_count(pass_count);
+                accepted_regions += 1;
+            }
+        }
+
+        assert_eq!(accepted_regions, 21);
+        assert_eq!(accepted_render_passes, 63);
+        assert_eq!(remaining, 1);
+        assert!(accepted_render_passes < MAX_BACKDROP_BLUR_PARAMETER_BUFFERS);
+    }
 
     #[test]
     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
