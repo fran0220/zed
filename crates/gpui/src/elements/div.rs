@@ -1984,10 +1984,6 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
-        if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
-            scroll_handle.scroll_to_active_item();
-        }
-
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -2418,15 +2414,13 @@ impl Interactivity {
         }
 
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
-            let mut scroll_to_bottom = false;
-            let mut tracked_scroll_handle = self
-                .tracked_scroll_handle
-                .as_ref()
-                .map(|handle| handle.0.borrow_mut());
-            if let Some(mut scroll_handle_state) = tracked_scroll_handle.as_deref_mut() {
+            let scroll_to_bottom = if let Some(scroll_handle) = &self.tracked_scroll_handle {
+                let mut scroll_handle_state = scroll_handle.0.borrow_mut();
                 scroll_handle_state.overflow = style.overflow;
-                scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
-            }
+                mem::take(&mut scroll_handle_state.scroll_to_bottom)
+            } else {
+                false
+            };
 
             let rem_size = window.rem_size();
             let padding = style.padding.to_pixels(bounds.size.into(), rem_size);
@@ -2441,6 +2435,14 @@ impl Interactivity {
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
+            if let Some(scroll_handle) = &self.tracked_scroll_handle {
+                {
+                    let mut scroll_handle_state = scroll_handle.0.borrow_mut();
+                    scroll_handle_state.max_offset = scroll_max;
+                    scroll_handle_state.bounds = bounds;
+                }
+                scroll_handle.scroll_to_active_item();
+            }
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -2450,11 +2452,6 @@ impl Interactivity {
                 scroll_offset.y = -scroll_max.y;
             } else {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
-            }
-
-            if let Some(mut scroll_handle_state) = tracked_scroll_handle {
-                scroll_handle_state.max_offset = scroll_max;
-                scroll_handle_state.bounds = bounds;
             }
 
             *scroll_offset
@@ -4680,6 +4677,45 @@ mod tests {
         handle.scroll_to_active_item();
 
         assert_eq!(handle.offset().y, px(-25.));
+    }
+
+    struct InitiallyScrolledVariableList {
+        handle: ScrollHandle,
+    }
+
+    impl Render for InitiallyScrolledVariableList {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(100.))
+                .h(px(80.))
+                .flex()
+                .flex_col()
+                .id("initially-scrolled-variable-list")
+                .overflow_y_scroll()
+                .track_scroll(&self.handle)
+                .children([
+                    div().h(px(30.)).flex_none(),
+                    div().h(px(40.)).flex_none(),
+                    div().h(px(50.)).flex_none(),
+                ])
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_handle_reveals_a_variable_height_child_on_first_prepaint(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        handle.scroll_to_item(2);
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let handle = handle.clone();
+                move |_, _| InitiallyScrolledVariableList { handle }
+            })
+            .into();
+
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .expect("draw list");
+
+        assert_eq!(handle.offset().y, px(-40.));
     }
 
     fn setup_tooltip_owner_test(
