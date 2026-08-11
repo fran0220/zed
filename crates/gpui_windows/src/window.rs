@@ -38,6 +38,9 @@ struct HostedPlatformView {
     handle: PlatformViewHandle,
     previous_parent: Option<HWND>,
     previous_style: isize,
+    previous_ex_style: Option<isize>,
+    cleanup_pending: bool,
+    last_bounds: Cell<Option<Bounds<DevicePixels>>>,
 }
 
 impl std::ops::Deref for WindowsWindow {
@@ -600,6 +603,45 @@ impl rwh::HasDisplayHandle for WindowsWindow {
     }
 }
 
+fn get_window_style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<isize> {
+    unsafe {
+        SetLastError(WIN32_ERROR::default());
+        let value = get_window_long(hwnd, index);
+        let error = GetLastError();
+        anyhow::ensure!(
+            value != 0 || error == WIN32_ERROR::default(),
+            "failed to read HWND style: {}",
+            error.0
+        );
+        Ok(value)
+    }
+}
+
+fn set_window_style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> Result<()> {
+    unsafe {
+        set_window_long(hwnd, index, value);
+    }
+    anyhow::ensure!(
+        get_window_style(hwnd, index)? == value,
+        "HWND style did not match the requested value"
+    );
+    Ok(())
+}
+
+fn get_window_class_style(hwnd: HWND) -> Result<u32> {
+    unsafe {
+        SetLastError(WIN32_ERROR::default());
+        let value = GetClassLongW(hwnd, GCL_STYLE);
+        let error = GetLastError();
+        anyhow::ensure!(
+            value != 0 || error == WIN32_ERROR::default(),
+            "failed to read HWND class style: {}",
+            error.0
+        );
+        Ok(value)
+    }
+}
+
 fn attach_platform_view(
     parent: HWND,
     placement: &PlatformViewPlacement,
@@ -611,17 +653,34 @@ fn attach_platform_view(
         "platform view HWND is no longer valid"
     );
 
-    let previous_style = unsafe { get_window_long(hwnd, GWL_STYLE) };
+    let previous_style = get_window_style(hwnd, GWL_STYLE)?;
     anyhow::ensure!(
         previous_style & WS_CHILD.0 as isize != 0,
         "platform view HWND must have the WS_CHILD style"
     );
+    let parent_ex_style = get_window_style(parent, GWL_EXSTYLE)?;
+    let child_ex_style = get_window_style(hwnd, GWL_EXSTYLE)?;
+    // A no-redirection parent does not provide ordinary child windows with a
+    // desktop-composed surface, so compatible children need an opaque layered
+    // surface while hosted between GPUI's DirectComposition targets.
+    let needs_layered_child = parent_ex_style & WS_EX_NOREDIRECTIONBITMAP.0 as isize != 0
+        && child_ex_style & WS_EX_LAYERED.0 as isize == 0;
+    if needs_layered_child {
+        let class_style = get_window_class_style(hwnd)?;
+        anyhow::ensure!(
+            class_style & (CS_OWNDC | CS_CLASSDC).0 == 0,
+            "platform view HWND classes with CS_OWNDC or CS_CLASSDC cannot be layered"
+        );
+    }
     let previous_parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
     let previous_parent = (!previous_parent.is_invalid()).then_some(previous_parent);
-    let hosted = HostedPlatformView {
+    let mut hosted = HostedPlatformView {
         handle: placement.handle.clone(),
         previous_parent,
         previous_style,
+        previous_ex_style: needs_layered_child.then_some(child_ex_style),
+        cleanup_pending: false,
+        last_bounds: Cell::new(None),
     };
 
     let attach_result = (|| {
@@ -629,20 +688,30 @@ fn attach_platform_view(
             let _was_visible = ShowWindow(hwnd, SW_HIDE);
             let hosted_style =
                 (previous_style | WS_CLIPSIBLINGS.0 as isize) & !(WS_VISIBLE.0 as isize);
-            set_window_long(hwnd, GWL_STYLE, hosted_style);
-            anyhow::ensure!(
-                get_window_long(hwnd, GWL_STYLE) == hosted_style,
-                "failed to apply platform view child-window style"
-            );
+            set_window_style(hwnd, GWL_STYLE, hosted_style)?;
             if GetAncestor(hwnd, GA_PARENT) != parent {
                 SetParent(hwnd, Some(parent)).context("failed to parent platform view HWND")?;
+            }
+            if let Some(previous_ex_style) = hosted.previous_ex_style {
+                set_window_style(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    previous_ex_style | WS_EX_LAYERED.0 as isize,
+                )?;
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+                    .context("failed to make platform view HWND opaque")?;
             }
         }
         place_platform_view(&hosted, placement.bounds, scale_factor)
     })();
 
     if let Err(error) = attach_result {
-        rollback_platform_view(parent, &hosted).log_err();
+        if let Err(rollback_error) = rollback_platform_view(parent, &hosted) {
+            log::error!("failed to attach platform view HWND: {error:#}");
+            log::error!("failed to roll back platform view HWND: {rollback_error:#}");
+            hosted.cleanup_pending = true;
+            return Ok(hosted);
+        }
         return Err(error);
     }
 
@@ -655,6 +724,7 @@ fn place_platform_view(
     scale_factor: f32,
 ) -> Result<()> {
     let bounds = bounds.to_device_pixels(scale_factor);
+    let bounds_changed = hosted.last_bounds.replace(Some(bounds)) != Some(bounds);
     unsafe {
         SetWindowPos(
             hosted.handle.as_hwnd(),
@@ -666,6 +736,16 @@ fn place_platform_view(
             SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
         )
         .context("failed to place platform view HWND")?;
+        if bounds_changed && hosted.previous_ex_style.is_some() {
+            RedrawWindow(
+                Some(hosted.handle.as_hwnd()),
+                None,
+                None,
+                RDW_ALLCHILDREN | RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+            )
+            .ok()
+            .context("failed to redraw layered platform view HWND")?;
+        }
     }
     Ok(())
 }
@@ -678,6 +758,11 @@ fn detach_platform_view(parent: HWND, hosted: &HostedPlatformView) -> Result<()>
 
     unsafe {
         let _was_visible = ShowWindow(hwnd, SW_HIDE);
+        let detached_style = hosted.previous_style & !(WS_VISIBLE.0 as isize);
+        set_window_style(hwnd, GWL_STYLE, detached_style)?;
+        if let Some(previous_ex_style) = hosted.previous_ex_style {
+            set_window_style(hwnd, GWL_EXSTYLE, previous_ex_style)?;
+        }
         if GetAncestor(hwnd, GA_PARENT) == parent {
             let previous_parent = hosted.previous_parent.filter(|previous_parent| {
                 *previous_parent != parent && IsWindow(Some(*previous_parent)).as_bool()
@@ -687,12 +772,6 @@ fn detach_platform_view(parent: HWND, hosted: &HostedPlatformView) -> Result<()>
                 SetParent(hwnd, None).context("failed to detach platform view HWND")?;
             }
         }
-        let detached_style = hosted.previous_style & !(WS_VISIBLE.0 as isize);
-        set_window_long(hwnd, GWL_STYLE, detached_style);
-        anyhow::ensure!(
-            get_window_long(hwnd, GWL_STYLE) == detached_style,
-            "failed to restore platform view child-window style"
-        );
         let _was_visible = ShowWindow(hwnd, SW_HIDE);
     }
     Ok(())
@@ -705,15 +784,15 @@ fn rollback_platform_view(parent: HWND, hosted: &HostedPlatformView) -> Result<(
     }
 
     unsafe {
+        let _was_visible = ShowWindow(hwnd, SW_HIDE);
+        set_window_style(hwnd, GWL_STYLE, hosted.previous_style)?;
+        if let Some(previous_ex_style) = hosted.previous_ex_style {
+            set_window_style(hwnd, GWL_EXSTYLE, previous_ex_style)?;
+        }
         if GetAncestor(hwnd, GA_PARENT) == parent {
             SetParent(hwnd, hosted.previous_parent)
                 .context("failed to restore platform view parent after attach failure")?;
         }
-        set_window_long(hwnd, GWL_STYLE, hosted.previous_style);
-        anyhow::ensure!(
-            get_window_long(hwnd, GWL_STYLE) == hosted.previous_style,
-            "failed to restore platform view style after attach failure"
-        );
         let _was_visible = ShowWindow(
             hwnd,
             if hosted.previous_style & WS_VISIBLE.0 as isize != 0 {
@@ -726,9 +805,9 @@ fn rollback_platform_view(parent: HWND, hosted: &HostedPlatformView) -> Result<(
     Ok(())
 }
 
-fn platform_view_can_be_forgotten(parent: HWND, hosted: &HostedPlatformView) -> bool {
+fn platform_view_can_be_forgotten(hosted: &HostedPlatformView) -> bool {
     let hwnd = hosted.handle.as_hwnd();
-    !unsafe { IsWindow(Some(hwnd)) }.as_bool() || unsafe { GetAncestor(hwnd, GA_PARENT) } != parent
+    !unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
 fn update_platform_views(window: &WindowsWindowInner, update: &PlatformViewUpdate) {
@@ -743,7 +822,7 @@ fn update_platform_views(window: &WindowsWindowInner, update: &PlatformViewUpdat
             continue;
         };
         let detach_result = detach_platform_view(parent, &hosted[index]);
-        if detach_result.is_ok() || platform_view_can_be_forgotten(parent, &hosted[index]) {
+        if detach_result.is_ok() || platform_view_can_be_forgotten(&hosted[index]) {
             hosted.remove(index);
         }
         detach_result.log_err();
@@ -755,6 +834,20 @@ fn update_platform_views(window: &WindowsWindowInner, update: &PlatformViewUpdat
             .position(|hosted| hosted.handle.id() == placement.handle.id())
         {
             let view = hosted.remove(index);
+            if view.cleanup_pending {
+                if let Err(error) = rollback_platform_view(parent, &view) {
+                    log::error!("failed to roll back platform view HWND: {error:#}");
+                    hosted.push(view);
+                    continue;
+                }
+                if let Some(view) =
+                    attach_platform_view(parent, placement, window.state.scale_factor.get())
+                        .log_err()
+                {
+                    hosted.push(view);
+                }
+                continue;
+            }
             place_platform_view(&view, placement.bounds, window.state.scale_factor.get()).log_err();
             hosted.push(view);
             continue;
@@ -773,7 +866,7 @@ pub(crate) fn detach_all_platform_views(window: &WindowsWindowInner) -> bool {
     let mut index = 0;
     while index < hosted.len() {
         let detach_result = detach_platform_view(window.hwnd, &hosted[index]);
-        if detach_result.is_ok() || platform_view_can_be_forgotten(window.hwnd, &hosted[index]) {
+        if detach_result.is_ok() || platform_view_can_be_forgotten(&hosted[index]) {
             hosted.remove(index);
         } else {
             index += 1;
@@ -1839,7 +1932,9 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClickState, ScreenToClient, attach_platform_view, detach_platform_view};
+    use super::{
+        ClickState, ScreenToClient, attach_platform_view, detach_platform_view, get_window_style,
+    };
     use gpui::{
         Bounds, DevicePixels, MouseButton, PlatformViewHandle, PlatformViewPlacement, point, px,
         size,
@@ -1848,17 +1943,21 @@ mod tests {
     use windows::Win32::{
         Foundation::{HWND, POINT, RECT},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GA_PARENT, GWL_STYLE, GetAncestor, GetWindowLongPtrW,
-            GetWindowRect, IsWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_CLIPSIBLINGS,
-            WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, GA_PARENT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+            GetWindowLongPtrW, GetWindowRect, IsWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
+            WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
         },
     };
     use windows::core::w;
 
-    fn create_test_window(parent: Option<HWND>, style: WINDOW_STYLE) -> HWND {
+    fn create_test_window(
+        parent: Option<HWND>,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+    ) -> HWND {
         unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                ex_style,
                 w!("STATIC"),
                 None,
                 style,
@@ -1877,10 +1976,16 @@ mod tests {
 
     #[test]
     fn platform_view_reparents_places_and_restores_child_hwnd() {
-        let original_parent = create_test_window(None, WINDOW_STYLE::default());
-        let host = create_test_window(None, WINDOW_STYLE::default());
-        let child = create_test_window(Some(original_parent), WS_CHILD | WS_VISIBLE);
+        let original_parent =
+            create_test_window(None, WINDOW_STYLE::default(), WINDOW_EX_STYLE::default());
+        let host = create_test_window(None, WINDOW_STYLE::default(), WS_EX_NOREDIRECTIONBITMAP);
+        let child = create_test_window(
+            Some(original_parent),
+            WS_CHILD | WS_VISIBLE,
+            WINDOW_EX_STYLE::default(),
+        );
         let original_style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) };
+        let original_ex_style = get_window_style(child, GWL_EXSTYLE).expect("failed to read style");
         {
             let placement = PlatformViewPlacement {
                 handle: unsafe { PlatformViewHandle::from_hwnd(child) },
@@ -1897,6 +2002,11 @@ mod tests {
             let hosted_style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) };
             assert_ne!(hosted_style & WS_VISIBLE.0 as isize, 0);
             assert_ne!(hosted_style & WS_CLIPSIBLINGS.0 as isize, 0);
+            assert_ne!(
+                get_window_style(child, GWL_EXSTYLE).expect("failed to read style")
+                    & WS_EX_LAYERED.0 as isize,
+                0
+            );
             let mut rect = RECT::default();
             unsafe { GetWindowRect(child, &mut rect) }.expect("failed to read child bounds");
             let mut origin = POINT {
@@ -1915,6 +2025,10 @@ mod tests {
             assert_eq!(
                 unsafe { GetWindowLongPtrW(child, GWL_STYLE) },
                 original_style & !(WS_VISIBLE.0 as isize)
+            );
+            assert_eq!(
+                get_window_style(child, GWL_EXSTYLE).expect("failed to read style"),
+                original_ex_style
             );
         }
         assert!(unsafe { IsWindow(Some(child)) }.as_bool());
